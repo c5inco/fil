@@ -7,6 +7,7 @@ import {
   CylinderGeometry,
   Float32BufferAttribute,
   Group,
+  InstancedMesh,
   Matrix4,
   Mesh,
   MeshStandardMaterial,
@@ -30,6 +31,7 @@ import {
   setTitle,
   summarize,
   worldBox,
+  worldTriangles,
 } from '../../src/backend/model3d/scene.js';
 import { verticalAngle } from '../../src/backend/model3d/shots.js';
 import { cleanAgentOps, sideDir } from '../../server/model3d.js';
@@ -80,6 +82,38 @@ const triangles = (geo, m = new Matrix4()) =>
   );
 const boxAt = (w, h, d, x, y, z) =>
   triangles(new BoxGeometry(w, h, d), new Matrix4().makeTranslation(x, y, z));
+
+test('world triangles keep plain, instanced and morphed corners in drawing order', () => {
+  const root = new Group();
+  root.position.set(3, -2, 5);
+  root.rotation.set(0.4, -0.7, 0.1);
+  const box = new BoxGeometry(1, 2, 3);
+  const plain = new Mesh(box.toNonIndexed());
+  plain.scale.set(-2, 0.5, 3);
+  plain.rotation.y = 0.3;
+  const copies = new InstancedMesh(plain.geometry, plain.material, 2);
+  const shift = new Matrix4().makeTranslation(7, 1, -4);
+  copies.setMatrixAt(1, shift);
+  const g = plain.geometry.clone();
+  g.morphAttributes.position = [
+    plain.geometry.clone().translate(0, 4, 0).attributes.position,
+  ];
+  const posed = new Mesh(g);
+  posed.morphTargetInfluences[0] = 0.25;
+  root.add(copies, plain, posed);
+  root.updateMatrixWorld(true);
+  const expected = Float32Array.from([
+    ...triangles(box, root.matrixWorld),
+    ...triangles(box, root.matrixWorld.clone().multiply(shift)),
+    ...triangles(box, plain.matrixWorld),
+    ...triangles(box.clone().translate(0, 1, 0), posed.matrixWorld),
+  ]);
+  assert.deepEqual(worldTriangles(root), expected);
+  assert.deepEqual(
+    worldTriangles(root, { most: 36 }),
+    expected.slice(0, 36 * 9),
+  );
+});
 
 test('measured on their surfaces: resting, floating, sunk, running into, over nothing', () => {
   const board = boxAt(0.4, 0.04, 0.24, 0, 0.02, 0);

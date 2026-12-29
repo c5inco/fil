@@ -2837,6 +2837,39 @@ export function worldTriangles(o, { most = 3e6 } = {}) {
     const pos = g.attributes.position;
     const idx = g.index;
     const n = idx ? idx.count : pos.count;
+    // Plain triangles are already in output order. Write them directly
+    // only when the mesh draws the stored positions and the matrix is
+    // affine. Leave poses, custom attributes and copies to Three.js below.
+    const e = m.matrixWorld.elements;
+    if (
+      !idx &&
+      !m.isInstancedMesh &&
+      !g.morphAttributes?.position &&
+      m.getVertexPosition === Mesh.prototype.getVertexPosition &&
+      pos instanceof BufferAttribute &&
+      pos.getX === BufferAttribute.prototype.getX &&
+      pos.getY === BufferAttribute.prototype.getY &&
+      pos.getZ === BufferAttribute.prototype.getZ &&
+      pos.itemSize === 3 &&
+      !pos.normalized &&
+      pos.array instanceof Float32Array &&
+      n % 3 === 0 &&
+      e[3] === 0 &&
+      e[7] === 0 &&
+      e[11] === 0 &&
+      e[15] === 1
+    ) {
+      const a = pos.array;
+      for (let i = 0; i < n * 3; i += 3) {
+        const x = a[i],
+          y = a[i + 1],
+          z = a[i + 2];
+        out[at++] = e[0] * x + e[4] * y + e[8] * z + e[12];
+        out[at++] = e[1] * x + e[5] * y + e[9] * z + e[13];
+        out[at++] = e[2] * x + e[6] * y + e[10] * z + e[14];
+      }
+      continue;
+    }
     const local = new Float32Array(pos.count * 3);
     for (let i = 0; i < pos.count; i++) {
       // A scatter's copies are its matrices; anything else as drawn.
