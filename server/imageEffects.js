@@ -1,5 +1,6 @@
 import sharp from 'sharp';
 import { normEffect, pixelList, rgbOf } from '../src/backend/effects.js';
+import { softPixels, parallelSoft } from './imageEffectsWorker.js';
 
 /* Effects (src/backend/effects.js) on a whole picture, made here for
    agents (mcpTools.js apply_effects) as the Edit tab's Effects tool makes
@@ -463,8 +464,22 @@ export function fxRaster(
   return p;
 }
 
-/** Eight-bit pixels `px` (`n` channels) with `list`'s pixel effects drawn. */
-export function rasterFx(px, w, h, n, list, k = 1) {
+/** Eight-bit pixels `px` (`n` channels) with `list`'s pixel effects drawn.
+    Picture layers need the result synchronously; effectsPicture can wait
+    for workers on a large photo. */
+export function rasterFx(px, w, h, n, list, k = 1, parallel = false) {
+  const fx = pixelList(list);
+  if (
+    (n === 3 || n === 4) &&
+    fx.length === 3 &&
+    fx[0].t === 'contrast' &&
+    fx[1].t === 'highlights' &&
+    fx[2].t === 'shadows'
+  ) {
+    const amounts = fx.map((e) => normEffect(e).v);
+    if (parallel && w * h >= 4_000_000) return parallelSoft(px, n, amounts);
+    return softPixels(px, n, amounts);
+  }
   let p = new Uint16Array(px.length);
   for (let i = 0; i < p.length; i++) p[i] = px[i] * 257;
   p = fxRaster(p, w, h, list, { n, k });
@@ -520,7 +535,7 @@ export async function effectsPicture(
     w = sw;
     h = sh;
   }
-  if (pixelList(list).length) px = rasterFx(px, w, h, n, list, k);
+  if (pixelList(list).length) px = await rasterFx(px, w, h, n, list, k, true);
   let clear = false;
   if (n === 4)
     for (let i = 3; i < px.length; i += 4)
