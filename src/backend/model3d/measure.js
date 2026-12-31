@@ -8,6 +8,17 @@
     surface at (x, z) no higher than `below` (null: none), `bottom(x, z)`
     the lowest. `box` [x0, y0, z0, x1, y1, z1] of all of them. */
 export function surfaces(tris, cells = 96) {
+  const { box, heights } = surfaceIndex(tris, cells);
+  if (!heights)
+    return { box, top: () => null, bottom: () => null, empty: true };
+  return {
+    box,
+    top: (x, z, below = Infinity) => heights(x, z, below).top,
+    bottom: (x, z) => heights(x, z, Infinity).bottom,
+  };
+}
+
+function surfaceIndex(tris, cells = 96) {
   let x0 = Infinity,
     y0 = Infinity,
     z0 = Infinity,
@@ -26,106 +37,153 @@ export function surfaces(tris, cells = 96) {
     if (z > z1) z1 = z;
   }
   const box = [x0, y0, z0, x1, y1, z1];
-  if (!Number.isFinite(x0))
-    return { box, top: () => null, bottom: () => null, empty: true };
+  if (!Number.isFinite(x0)) return { box };
   const cell = Math.max((x1 - x0 + z1 - z0) / cells, 1e-4);
-  const grid = new Map();
-  const list = [];
-  const key = (i, k) => i * 73856093 + k * 19349663;
-  for (let t = 0; t + 8 < tris.length; t += 9) {
-    const ax = tris[t],
-      az = tris[t + 2],
-      bx = tris[t + 3],
-      bz = tris[t + 5],
-      cx = tris[t + 6],
-      cz = tris[t + 8];
+  const ox = Math.floor(x0 / cell),
+    oz = Math.floor(z0 / cell),
+    nx = Math.floor(x1 / cell) - ox + 1,
+    nz = Math.floor(z1 / cell) - oz + 1;
+  const n = Math.floor(tris.length / 9);
+  const areas = new Float64Array(n);
+  // Count the triangles per cell. For a very fine grid or a mesh of broad,
+  // overlapping faces, keep just the cell ranges instead of expanding them.
+  const starts = nx * nz <= 65536 ? new Uint32Array(nx * nz + 1) : null;
+  const limit = Math.min(0xffffffff, 16384 + 8 * n);
+  let ranges = starts ? new Uint16Array(n * 4) : new Float64Array(n * 4);
+  let total = 0;
+  for (let t = 0; t < n; t++) {
+    const i = t * 9;
+    const ax = tris[i],
+      az = tris[i + 2],
+      bx = tris[i + 3],
+      bz = tris[i + 5],
+      cx = tris[i + 6],
+      cz = tris[i + 8];
     const area = (bx - ax) * (cz - az) - (cx - ax) * (bz - az);
     // Edge-on from above (a wall): no surface to stand on.
-    if (Math.abs(area) < 1e-14) continue;
-    const id = list.length;
-    list.push(t, area);
-    const lx = Math.min(ax, bx, cx),
-      hx = Math.max(ax, bx, cx),
-      lz = Math.min(az, bz, cz),
-      hz = Math.max(az, bz, cz);
-    for (let i = Math.floor(lx / cell); i <= Math.floor(hx / cell); i++)
-      for (let k = Math.floor(lz / cell); k <= Math.floor(hz / cell); k++) {
-        const g = grid.get(key(i, k));
-        if (g) g.push(id);
-        else grid.set(key(i, k), [id]);
-      }
+    if (!(Math.abs(area) >= 1e-14)) continue;
+    areas[t] = area;
+    const lx = Math.floor(Math.min(ax, bx, cx) / cell) - ox,
+      hx = Math.floor(Math.max(ax, bx, cx) / cell) - ox,
+      lz = Math.floor(Math.min(az, bz, cz) / cell) - oz,
+      hz = Math.floor(Math.max(az, bz, cz) / cell) - oz;
+    ranges[4 * t] = lx;
+    ranges[4 * t + 1] = hx;
+    ranges[4 * t + 2] = lz;
+    ranges[4 * t + 3] = hz;
+    total += (hx - lx + 1) * (hz - lz + 1);
+    if (!starts || total > limit) continue;
+    for (let x = lx; x <= hx; x++)
+      for (let z = lz; z <= hz; z++) starts[x * nz + z]++;
   }
-  /** Each surface's height at (x, z): fn(y). */
-  const each = (x, z, fn) => {
-    for (const id of grid.get(
-      key(Math.floor(x / cell), Math.floor(z / cell)),
-    ) || []) {
-      const t = list[id],
-        area = list[id + 1];
-      const ax = tris[t],
-        ay = tris[t + 1],
-        az = tris[t + 2],
-        bx = tris[t + 3],
-        by = tris[t + 4],
-        bz = tris[t + 5],
-        cx = tris[t + 6],
-        cy = tris[t + 7],
-        cz = tris[t + 8];
-      const u = ((bx - x) * (cz - z) - (cx - x) * (bz - z)) / area;
-      const v = ((cx - x) * (az - z) - (ax - x) * (cz - z)) / area;
+  let ids = null;
+  if (starts && total <= limit) {
+    // Turn counts into end offsets, then fill backwards in drawing order.
+    ids = new Uint32Array(total);
+    for (let j = 1; j < starts.length; j++) starts[j] += starts[j - 1];
+    for (let t = n - 1; t >= 0; t--) {
+      if (!areas[t]) continue;
+      const r = t * 4;
+      for (let x = ranges[r]; x <= ranges[r + 1]; x++)
+        for (let z = ranges[r + 2]; z <= ranges[r + 3]; z++)
+          ids[--starts[x * nz + z]] = t;
+    }
+    ranges = null;
+  }
+  // Keep both heights from one pass. Only the numbers escape the index.
+  const hit = { top: null, bottom: null };
+  function heights(x, z, below) {
+    const ix = Math.floor(x / cell) - ox,
+      iz = Math.floor(z / cell) - oz;
+    hit.top = hit.bottom = null;
+    if (!(ix >= 0 && ix < nx && iz >= 0 && iz < nz)) return hit;
+    const k = ix * nz + iz;
+    const end = ids ? starts[k + 1] : n;
+    for (let j = ids ? starts[k] : 0; j < end; j++) {
+      const t = ids ? ids[j] : j;
+      if (ranges) {
+        const r = t * 4;
+        if (
+          !areas[t] ||
+          ix < ranges[r] ||
+          ix > ranges[r + 1] ||
+          iz < ranges[r + 2] ||
+          iz > ranges[r + 3]
+        )
+          continue;
+      }
+      const i = t * 9;
+      const ax = tris[i] - x,
+        az = tris[i + 2] - z,
+        bx = tris[i + 3] - x,
+        bz = tris[i + 5] - z,
+        cx = tris[i + 6] - x,
+        cz = tris[i + 8] - z;
+      const u = (bx * cz - cx * bz) / areas[t];
+      const v = (cx * az - ax * cz) / areas[t];
       const w = 1 - u - v;
       if (u < -1e-9 || v < -1e-9 || w < -1e-9) continue;
-      fn(ay * u + by * v + cy * w);
+      const y = tris[i + 1] * u + tris[i + 4] * v + tris[i + 7] * w;
+      if (y <= below && (hit.top === null || y > hit.top)) hit.top = y;
+      if (hit.bottom === null || y < hit.bottom) hit.bottom = y;
     }
-  };
-  return {
-    box,
-    top(x, z, below = Infinity) {
-      let best = null;
-      each(x, z, (y) => {
-        if (y <= below && (best === null || y > best)) best = y;
-      });
-      return best;
-    },
-    bottom(x, z) {
-      let best = null;
-      each(x, z, (y) => {
-        if (best === null || y < best) best = y;
-      });
-      return best;
-    },
-  };
+    return hit;
+  }
+  return { box, heights };
 }
 
 /** Points to test a body by: its triangles' corners and middles (at most
     `most`, evenly picked), those within `band` of its lowest point only
     when `band` is given. */
 export function pointsOf(tris, { band = null, most = 1500 } = {}) {
-  let lo = Infinity;
-  for (let i = 1; i < tris.length; i += 3) lo = Math.min(lo, tris[i]);
-  const pts = [];
-  // A big body tested all over: every so many triangles.
-  const every =
-    band === null ? Math.max(1, Math.floor(tris.length / 9 / most)) * 9 : 9;
-  for (let t = 0; t + 8 < tris.length; t += every) {
-    const ys = [tris[t + 1], tris[t + 4], tris[t + 7]];
-    if (band !== null && Math.min(...ys) > lo + band) continue;
-    for (let j = 0; j < 9; j += 3)
-      if (band === null || tris[t + j + 1] <= lo + band)
-        pts.push(tris[t + j], tris[t + j + 1], tris[t + j + 2]);
-    pts.push(
-      (tris[t] + tris[t + 3] + tris[t + 6]) / 3,
-      (ys[0] + ys[1] + ys[2]) / 3,
-      (tris[t + 2] + tris[t + 5] + tris[t + 8]) / 3,
-    );
+  const n = Math.floor(tris.length / 9);
+  if (!n || !(most > 0)) return [];
+  // Count candidates without building the (often much larger) point list.
+  // Across the whole body there are four per sampled triangle. In a band,
+  // remember where each triangle ends in the list, including its middle.
+  const every = Math.max(1, Math.floor(tris.length / 9 / most));
+  let count = 4 * Math.ceil(n / every);
+  let ends, cutoff;
+  if (band !== null) {
+    let lo = Infinity;
+    for (let i = 1; i < tris.length; i += 3) lo = Math.min(lo, tris[i]);
+    cutoff = lo + band;
+    ends = new Uint32Array(n);
+    count = 0;
+    for (let t = 0; t < n; t++) {
+      const i = t * 9;
+      const a = tris[i + 1],
+        b = tris[i + 4],
+        c = tris[i + 7];
+      if (!(Math.min(a, b, c) > cutoff))
+        count += 1 + (a <= cutoff) + (b <= cutoff) + (c <= cutoff);
+      ends[t] = count;
+    }
   }
-  const n = pts.length / 3;
-  if (n <= most) return pts;
   const out = [];
-  const step = n / most;
-  for (let i = 0; i < most; i++) {
-    const j = Math.floor(i * step) * 3;
-    out.push(pts[j], pts[j + 1], pts[j + 2]);
+  const take = Math.min(count, most);
+  const step = count / take;
+  let t = 0;
+  for (let p = 0; p < take; p++) {
+    const next = Math.floor(p * step);
+    let corner;
+    if (ends) {
+      while (ends[t] <= next) t++;
+      let seen = t ? ends[t - 1] : 0;
+      for (corner = 0; corner < 3; corner++)
+        if (tris[t * 9 + corner * 3 + 1] <= cutoff && seen++ === next) break;
+    } else {
+      t = Math.floor(next / 4) * every;
+      corner = next % 4;
+    }
+    const i = t * 9;
+    if (corner === 3)
+      for (let j = i; j < i + 3; j++)
+        out.push((tris[j] + tris[j + 3] + tris[j + 6]) / 3);
+    else {
+      const j = i + corner * 3;
+      out.push(tris[j], tris[j + 1], tris[j + 2]);
+    }
   }
   return out;
 }
@@ -140,6 +198,75 @@ const boxesMeet = (a, b, pad = 0) =>
   a[2] <= b[5] + pad &&
   b[2] <= a[5] + pad;
 
+// Test one pair at a time, skipping objects outside the sampled footprint.
+// Ties go by the first point that found a surface, then by scene order.
+function supportGaps(o, solid, pts, floor, reach) {
+  let x0 = Infinity,
+    z0 = Infinity,
+    x1 = -Infinity,
+    z1 = -Infinity;
+  let floorGap = null;
+  for (let i = 0; i < pts.length; i += 3) {
+    x0 = Math.min(x0, pts[i]);
+    x1 = Math.max(x1, pts[i]);
+    z0 = Math.min(z0, pts[i + 2]);
+    z1 = Math.max(z1, pts[i + 2]);
+    if (Number.isFinite(floor)) {
+      const gap = pts[i + 1] - floor;
+      if (floorGap === null || gap < floorGap) floorGap = gap;
+    }
+  }
+  const pairs = [];
+  for (const b of solid) {
+    const { box, heights } = b.s;
+    if (b === o || box[0] > x1 || box[3] < x0 || box[2] > z1 || box[5] < z0)
+      continue;
+    let best = null,
+      first;
+    for (let i = 0; i < pts.length; i += 3) {
+      const x = pts[i],
+        y = pts[i + 1],
+        z = pts[i + 2];
+      if (!overXZ(box, x, z)) continue;
+      // It can sink up to half its height, but not stand on a surface
+      // entirely above it by more than a hair.
+      const { top, bottom } = heights(x, z, y + reach);
+      if (top === null || (top > y && bottom > y + 1e-4)) continue;
+      if (best === null) first = i;
+      if (best === null || y - top < best) best = y - top;
+    }
+    if (best !== null) pairs.push([b.id, best, first]);
+  }
+  pairs.sort((a, b) => a[2] - b[2]);
+  const gaps = new Map();
+  if (floorGap !== null) gaps.set('floor', floorGap);
+  for (const [id, gap] of pairs)
+    if (!gaps.has(id) || gap < gaps.get(id)) gaps.set(id, gap);
+  return gaps;
+}
+
+// Only three interior points are needed, counted across both directions.
+function inside(body, { box, heights }, touch, count = 0) {
+  const pts = (body.probes ??= pointsOf(body.tris, { most: 1200 }));
+  for (let i = 0; i < pts.length; i += 3) {
+    const x = pts[i],
+      y = pts[i + 1],
+      z = pts[i + 2];
+    if (!overXZ(box, x, z, -touch) || y < box[1] + touch || y > box[4] - touch)
+      continue;
+    const { top, bottom } = heights(x, z, Infinity);
+    if (
+      top !== null &&
+      bottom !== null &&
+      y < top - touch &&
+      y > bottom + touch
+    ) {
+      if (++count === 3) break;
+    }
+  }
+  return count;
+}
+
 /** What each object rests on, and what it runs into. `objects`: [{ id,
     tris }] in the world, `floor` the floor's height. Each gets { on (an
     id, 'floor' or null: in the air over nothing), gap (metres: above 0 it
@@ -147,35 +274,15 @@ const boxesMeet = (a, b, pad = 0) =>
     ([ids] it runs into) }. `touch` is how close counts as touching. */
 export function relations(objects, { floor = 0, touch = 0.004 } = {}) {
   const solid = objects
-    .map((o) => ({ ...o, s: surfaces(o.tris) }))
-    .filter((o) => !o.s.empty);
+    .map(({ id, tris }) => ({ id, tris, s: surfaceIndex(tris), probes: null }))
+    .filter((o) => o.s.heights);
   const out = {};
   for (const o of solid) {
     const [, lo, , , hi] = o.s.box;
     const h = Math.max(hi - lo, 1e-4);
     // Its lowest points: where it would touch what's under it.
     const pts = pointsOf(o.tris, { band: Math.max(0.003, h * 0.2), most: 600 });
-    // The least gap to each thing under it: the floor and the others.
-    const gaps = new Map();
-    const consider = (on, gap) => {
-      if (!gaps.has(on) || gap < gaps.get(on)) gaps.set(on, gap);
-    };
-    for (let i = 0; i < pts.length; i += 3) {
-      const [x, y, z] = [pts[i], pts[i + 1], pts[i + 2]];
-      if (Number.isFinite(floor)) consider('floor', y - floor);
-      for (const b of solid) {
-        if (b === o || !overXZ(b.s.box, x, z)) continue;
-        // The surface under the point, or one it has sunk below (down to
-        // half its own height).
-        const s = b.s.top(x, z, y + h * 0.5);
-        if (s === null) continue;
-        // Under the other altogether (below its lowest there, by more than
-        // a hair): not standing on it.
-        const under = b.s.bottom(x, z);
-        if (s > y && under !== null && under > y + 1e-4) continue;
-        consider(b.id, y - s);
-      }
-    }
+    const gaps = supportGaps(o, solid, pts, floor, h * 0.5);
     // What it touches holds it (another thing before the floor); what it's
     // sunk into while touching another, it runs into; else what it's sunk
     // into, or the nearest under it.
@@ -209,33 +316,10 @@ export function relations(objects, { floor = 0, touch = 0.004 } = {}) {
       const A = solid[a],
         B = solid[b];
       if (!boxesMeet(A.s.box, B.s.box, -touch)) continue;
-      const inside = (P, Q) => {
-        const pts = pointsOf(P.tris, { most: 1200 });
-        let n = 0;
-        for (let i = 0; i < pts.length; i += 3) {
-          const [x, y, z] = [pts[i], pts[i + 1], pts[i + 2]];
-          if (
-            !overXZ(Q.s.box, x, z, -touch) ||
-            y < Q.s.box[1] + touch ||
-            y > Q.s.box[4] - touch
-          )
-            continue;
-          const top = Q.s.top(x, z);
-          const bot = Q.s.bottom(x, z);
-          if (
-            top !== null &&
-            bot !== null &&
-            y < top - touch &&
-            y > bot + touch
-          )
-            n++;
-        }
-        return n;
-      };
       // Resting on it (or sunk into it) is said by its gap.
       if (out[A.id]?.on === B.id || out[B.id]?.on === A.id) continue;
-      const n = inside(A, B) + inside(B, A);
-      if (n >= 3) {
+      const n = inside(A, B.s, touch);
+      if (n === 3 || inside(B, A.s, touch, n) === 3) {
         if (!out[A.id].into.includes(B.id)) out[A.id].into.push(B.id);
         if (!out[B.id].into.includes(A.id)) out[B.id].into.push(A.id);
       }
