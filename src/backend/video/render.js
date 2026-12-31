@@ -481,36 +481,40 @@ async function render(
     : NO_MIX;
   let gain = 1;
   let limit = null;
+  let measured = null;
   if (acodec && loud != null && sounds.length) {
     say(0.03, 'Measuring loudness');
     const meter = loudnessMeter(RATE);
+    limit = limiter(RATE);
+    // A single block can go straight from the meter to the limiter. Keep
+    // its look-ahead out of the measurement. If the last frame cuts sound
+    // short, extending the mix could change a fade, so mix separately.
+    const samples = Math.round(end * RATE);
+    const reuse =
+      end <= MIX_S && sounds.every((c) => endOf(c) <= samples / RATE);
     try {
       for (let t = 0; t < end; t += MIX_S) {
         if (stopped()) throw abort();
-        meter.add(
-          await mixSound(edit, store, t, Math.min(end, t + MIX_S), plan, has),
-        );
+        const to = reuse ? end + limit.look / RATE : Math.min(end, t + MIX_S);
+        const block = await mixSound(edit, store, t, to, plan, has);
+        if (reuse) measured = block;
+        meter.add(block, reuse ? samples : block.length);
       }
     } catch (e) {
       sceneBack?.();
       throw e;
     }
     gain = gainFor(meter.lufs(), loud);
-    limit = limiter(RATE);
   }
   // The next minute's sound (from `a` to `b`), as loud as asked, its
   // peaks held under the limiter's ceiling (it looks a moment past `b`).
   const soundFor = async (a, b) => {
     if (!limit) return mixSound(edit, store, a, b, plan, has);
     const n = Math.max(1, Math.round(b * RATE) - Math.round(a * RATE));
-    const got = await mixSound(
-      edit,
-      store,
-      a,
-      b + limit.look / RATE,
-      plan,
-      has,
-    );
+    const got =
+      measured ??
+      (await mixSound(edit, store, a, b + limit.look / RATE, plan, has));
+    measured = null;
     const planes = Array.from({ length: got.numberOfChannels }, (_, c) =>
       got.getChannelData(c),
     );

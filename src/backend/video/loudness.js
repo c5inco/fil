@@ -110,10 +110,10 @@ export function loudnessMeter(rate = 48000) {
     return sum;
   }
   return {
-    add(buf) {
+    add(buf, length = buf.length) {
       const l = buf.getChannelData(0);
       const r = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
-      const n = buf.length ?? l.length;
+      const n = length ?? l.length;
       // Keep the two filters in locals for a whole step at a time.
       for (let i = 0; i < n; ) {
         const end = Math.min(n, i + step - inStep);
@@ -170,48 +170,43 @@ export function limiter(
   // sum, a running mean that smooths each dip in).
   let held = 1;
   const ring = new Float64Array(look);
+  // Only peaks above the ceiling can lower the gain. Keep those still in
+  // the look-ahead window, strongest first, rather than the whole minute.
+  const peaks = new Float64Array(look);
+  const times = new Int32Array(look);
   let at = 0,
     sum;
   return {
     look,
     run(planes, n, gain = 1) {
-      const m = n + look;
-      // What each sample needs (1, or less to stay under the ceiling).
-      const need = new Float64Array(m);
-      for (let i = 0; i < m; i++) {
+      let head = 0,
+        tail = 0;
+      for (let j = 0; j < n + look - 1; j++) {
+        const i = j - look + 1;
+        if (head < tail && times[head % look] < i) head++;
         let p = 0;
-        for (const d of planes) p = Math.max(p, Math.abs((d[i] || 0) * gain));
-        need[i] = p > ceiling ? ceiling / p : 1;
-      }
-      // The least need in the next `look` samples (a sliding minimum).
-      const ahead = new Float64Array(n);
-      const q = new Int32Array(m);
-      let h = 0,
-        t = 0;
-      for (let i = 0; i < m; i++) {
-        while (t > h && need[q[t - 1]] >= need[i]) t--;
-        q[t++] = i;
-        const s = i - look + 1;
-        if (s >= 0 && s < n) {
-          while (q[h] < s) h++;
-          ahead[s] = need[q[h]];
+        for (let k = 0; k < planes.length; k++)
+          p = Math.max(p, Math.abs((planes[k][j] || 0) * gain));
+        if (p > ceiling) {
+          while (tail > head && peaks[(tail - 1) % look] <= p) tail--;
+          times[tail % look] = j;
+          peaks[tail++ % look] = p;
         }
-      }
-      // There is no lead-in before the first sample. Start the smoothing
-      // history at the gain the opening window already needs.
-      if (n && sum === undefined) {
-        ring.fill(ahead[0]);
-        sum = look * ahead[0];
-      }
-      for (let i = 0; i < n; i++) {
+        if (i < 0) continue;
+        const need = head < tail ? ceiling / peaks[head % look] : 1;
+        // No lead-in: start the smoothing history at the opening gain.
+        if (sum === undefined) {
+          ring.fill(need);
+          sum = look * need;
+        }
         // Down at once, back up slowly; then smoothed over `look`, which
         // the minimum ahead leaves room for.
-        held = Math.min(ahead[i], 1 - (1 - held) * back);
+        held = Math.min(need, 1 - (1 - held) * back);
         sum += held - ring[at];
         ring[at] = held;
-        at = (at + 1) % look;
+        if (++at === look) at = 0;
         const g = gain * Math.min(1, sum / look);
-        for (const d of planes) d[i] *= g;
+        for (let k = 0; k < planes.length; k++) planes[k][i] *= g;
       }
     },
   };

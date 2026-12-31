@@ -237,6 +237,15 @@ test('loudness is measured as BS.1770 does, and the target sets the gain', () =>
   assert.equal(loudOf({ loud: -99 }), -14);
 });
 
+test('loudness excludes the limiter’s look-ahead even at a step boundary', () => {
+  const block = sine(997, 0.1, 1);
+  const n = block.length - limiter().look;
+  block.getChannelData(0).fill(1, n);
+  const m = loudnessMeter();
+  m.add(block, n);
+  near(m.lufs(), -20, 0.1);
+});
+
 test('loudness keeps independent channel histories across partial steps', () => {
   const rate = 44100;
   const left = sine(997, 0.2, 1, rate).getChannelData(0);
@@ -279,6 +288,8 @@ test('the limiter holds peaks under the ceiling, the same in stretches as in one
     for (let i = 0; i < d.length; i++)
       d[i] = 0.4 * Math.sin((2 * Math.PI * 220 * i) / rate);
     for (let i = 20000; i < 20050; i++) d[i] = 1.8;
+    // A falling peak longer than the look-ahead straddles the block split.
+    for (let i = 23600; i < 24500; i++) d[i] = 2 - (i - 23600) / 1000;
     return d;
   };
   const whole = make();
