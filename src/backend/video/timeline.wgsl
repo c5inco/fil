@@ -160,3 +160,100 @@ fn small() -> bool {
   }
   return finish(p,textureSampleBaseClampToEdge(video,linearClamp,uv(p.local)));
 }
+
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Point {
+  let st = vec2f(f32(i % 2u), f32(i / 2u));
+  return Point(vec4f(st*vec2f(2,-2)+vec2f(-1,1),0,1), st);
+}
+
+@fragment fn blit(p: Point) -> @location(0) vec4f {
+  return textureSampleLevel(source,linearClamp,p.local,0);
+}
+
+// Filter premultiplied colour and coverage together. Outside the layer
+// the taps contribute transparent black, not a stretched edge pixel.
+fn gaussian(p: Point, axis: vec2i) -> vec4f {
+  let sigma = max(layer.iris.w, 0.01);
+  let radius = i32(ceil(sigma*3));
+  let size = vec2i(textureDimensions(source));
+  var sum = vec4f(0);
+  var weight = 0.0;
+  for (var i = -radius; i <= radius; i++) {
+    let w = exp(-0.5*f32(i*i)/(sigma*sigma));
+    let pos = vec2i(p.position.xy) + axis*i;
+    if all(pos >= vec2i(0)) && all(pos < size) { sum += textureLoad(source,pos,0)*w; }
+    weight += w;
+  }
+  return sum/weight;
+}
+@fragment fn horizontal(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(1,0)); }
+@fragment fn vertical(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(0,1)); }
+
+@group(0) @binding(4) var previous: texture_2d<f32>;
+@group(0) @binding(5) var vectors: texture_2d<f32>;
+
+@fragment fn luma(p: Point) -> @location(0) f32 {
+  let d = fwidth(p.local)*0.25;
+  let f = d*vec2f(1,-1);
+  let sum = textureSampleLevel(source,linearClamp,p.local-d,0) +
+            textureSampleLevel(source,linearClamp,p.local+d,0) +
+            textureSampleLevel(source,linearClamp,p.local-f,0) +
+            textureSampleLevel(source,linearClamp,p.local+f,0);
+  return dot(sum.rgb,vec3f(0.2126,0.7152,0.0722))*0.25;
+}
+
+// Backward optical flow. For each four-pixel block, search the previous
+// luminance image at successively finer offsets. Prefer stillness on ties.
+fn residual(center: vec2f, offset: vec2f, pixel: vec2f) -> f32 {
+  var error = 0.0;
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      let q = center + vec2f(f32(x),f32(y))*pixel;
+      error += abs(textureSampleLevel(source,linearClamp,q,0).r -
+                   textureSampleLevel(previous,linearClamp,q+offset*pixel,0).r);
+    }
+  }
+  return error/25.0;
+}
+@fragment fn estimate(p: Point) -> @location(0) vec4f {
+  let pixel = 1.0/vec2f(textureDimensions(source));
+  var best = vec2f(0);
+  var score = residual(p.local,best,pixel);
+  for (var stepSize = 4.0; stepSize >= 0.5; stepSize *= 0.5) {
+    let center = best;
+    for (var y = -1; y <= 1; y++) {
+      for (var x = -1; x <= 1; x++) {
+        if x == 0 && y == 0 { continue; }
+        let delta = center + vec2f(f32(x),f32(y))*stepSize;
+        let cost = residual(p.local,delta,pixel) + length(delta)*0.0008;
+        if cost < score { score = cost; best = delta; }
+      }
+    }
+  }
+  return vec4f(best*pixel,1.0-smoothstep(0.025,0.10,score),length(best));
+}
+
+// Diagnostic: rightward motion increases red, downward motion green.
+@fragment fn flow(p: Point) -> @location(0) vec4f {
+  let v = textureSampleLevel(vectors,linearClamp,p.local,0);
+  return vec4f(0.5-v.xy*vec2f(textureDimensions(vectors))*0.25*v.z,v.w*v.z/8.0,1);
+}
+
+@fragment fn denoise(p: Point) -> @location(0) vec4f {
+  let v = textureSampleLevel(vectors,linearClamp,p.local,0);
+  let a = textureSampleLevel(source,linearClamp,p.local,0);
+  let b = textureSampleLevel(previous,linearClamp,p.local+v.xy,0);
+  // Reject occlusions and cuts even inside a well-matched block.
+  return mix(a,b,0.5*v.z*(1.0-smoothstep(0.06,0.21,length(a-b))));
+}
+
+@fragment fn shutter(p: Point) -> @location(0) vec4f {
+  let v = textureSampleLevel(vectors,linearClamp,p.local,0);
+  let delta = v.xy*v.z/12.0;
+  var sum = textureSampleLevel(source,linearClamp,p.local,0);
+  if v.w*v.z < 0.25 { return sum; }
+  for (var i = 1; i <= 6; i++) {
+    sum += textureSampleLevel(source,linearClamp,p.local+delta*f32(i),0);
+  }
+  return sum/7.0;
+}

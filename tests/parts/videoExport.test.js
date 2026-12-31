@@ -70,6 +70,22 @@ test('the GPU stack samples retimed video in lane order and leaves the title on 
   );
   assert.equal(stack(['i', 't', 'b']), null);
   assert.equal(stack(lanes, { ...background, tm: 'brightness' }), null);
+  const blurred = stack(lanes, {
+    ...background,
+    cut: null,
+    scale: 0.5,
+    keys: {
+      blur: [
+        [0, 1],
+        [4, 5],
+      ],
+    },
+    fx: [
+      { t: 'blur', b: 8 },
+      { t: 'blur', b: 14, off: true },
+    ],
+  });
+  assert.equal(blurred.layers[0].sigma, 5);
   assert.equal(
     stack(lanes, { ...background, cut: null, fx: [{ t: 'grain', v: 12 }] }),
     null,
@@ -105,7 +121,14 @@ test('GPU transitions hold the incoming frame and clip in output coordinates at 
   );
   assert.ok(Math.abs(stack('iris', 2).layers[1].clipCircle - 0.5) < 1e-6);
   assert.ok(stack('black', 2).layers[1].dip.a > 0.999);
-  assert.equal(stack('blur', 2), null);
+  for (const [type, expected] of [
+    ['blur', 20],
+    ['whip', 46],
+  ]) {
+    const { layers } = stack(type, 2);
+    assert.equal(layers.length, 2);
+    for (const l of layers) assert.ok(Math.abs(l.sigma - expected) < 1e-6);
+  }
 });
 
 test('direct export keeps held decoder frames alive and releases lookahead on stop', async (t) => {
@@ -122,8 +145,8 @@ test('direct export keeps held decoder frames alive and releases lookahead on st
   const track = {
     codec: 'avc',
     canDecode: () => true,
-    getDisplayWidth: () => 3840,
-    getDisplayHeight: () => 2160,
+    getDisplayWidth: () => 7680,
+    getDisplayHeight: () => 4320,
     canBeTransparent: () => false,
     getRotation: () => 0,
     getFlip: () => false,
@@ -151,7 +174,7 @@ test('direct export keeps held decoder frames alive and releases lookahead on st
   const frames = new Frames(
     mb,
     { blob: () => new Blob() },
-    { kind: 'video', asset: 'x', at: 0, dur: 2 },
+    { kind: 'video', asset: 'x', at: 0, dur: 2, scale: 0.32 },
     3840,
     2160,
     {},

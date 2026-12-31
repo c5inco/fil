@@ -1,4 +1,4 @@
-import { FX_MAX, normEffect } from '../effects.js';
+import { blurOf, FX_MAX, normEffect } from '../effects.js';
 import { frameOf, sourceTime } from './edit.js';
 import { cropOf, fitSize, shotsAt, shownOf } from './frame.js';
 import { cutBlur } from './cutout.js';
@@ -30,14 +30,28 @@ const looks = [
   'golden',
 ];
 
+function motionEffect() {
+  try {
+    const name = localStorage.getItem('fil.webgpuMotion');
+    if (['flow', 'denoise', 'shutter'].includes(name)) return name;
+  } catch {
+    // Storage unavailable.
+  }
+}
+
 export function timelineMode(edit) {
   if (!timelineEnabled()) return null;
   const videos = edit.clips.filter((c) => c.kind === 'video' && c.asset);
   if (videos.some((c) => c.cut && !c.cutBg && !c.crop && !matteClip(c)))
     return 'cuts';
-  return videos.some(
-    (c) => c.trans?.type || c.fx?.some((e) => !e.off && looks.includes(e.t)),
-  )
+  return (videos.length && motionEffect()) ||
+    videos.some(
+      (c) =>
+        c.trans?.type ||
+        c.blur ||
+        c.keys?.blur ||
+        c.fx?.some((e) => !e.off && (looks.includes(e.t) || e.t === 'blur')),
+    )
     ? 'layers'
     : null;
 }
@@ -67,7 +81,6 @@ export function videoStack(edit, t, media, screen) {
       p.rx ||
       p.ry ||
       p.win ||
-      p.blur ||
       p.mask != null ||
       p.reveal < 1 ||
       p.draw < 1 ||
@@ -76,7 +89,7 @@ export function videoStack(edit, t, media, screen) {
       return null;
     const fx = [];
     for (const e of c.fx || []) {
-      if (e.off) continue;
+      if (e.off || e.t === 'blur') continue;
       const id = looks.indexOf(e.t);
       if (id < 0 || fx.length === FX_MAX) return null;
       fx.push([id, normEffect(e).v]);
@@ -103,6 +116,8 @@ export function videoStack(edit, t, media, screen) {
       return null;
     const [bw, bh] = fitSize(...shownOf(c, w, h), F, c.fit);
     layers.push({
+      id: c.id,
+      sigma: Math.hypot(p.blur > 0.3 ? p.blur : 0, blurOf(c.fx) * p.s),
       img,
       width,
       height,
@@ -120,7 +135,14 @@ export function videoStack(edit, t, media, screen) {
       rad: c.rad,
     });
   }
-  if (!layers.some((l, i) => l.cut || l.fx.length || shots[i].clip.trans?.type))
+  const motion = motionEffect();
+  if (
+    !layers.length ||
+    (!motion &&
+      !layers.some(
+        (l, i) => l.cut || l.sigma || l.fx.length || shots[i].clip.trans?.type,
+      ))
+  )
     return null;
   // Without a direct presentation surface the extra Canvas2D copy can
   // cause repeated frames on high-rate, colour-only stacks.
@@ -134,7 +156,7 @@ export function videoStack(edit, t, media, screen) {
     return null;
   const overlays = shots.slice(layers.length);
   if (overlays.some((s) => s.clip.kind === 'video')) return null;
-  return { F, layers, overlays };
+  return { F, layers, overlays, motion, t, fps: edit.fps };
 }
 
 // A colour-only timeline doesn't need LiteRT, its model or its WASM loader.
@@ -146,18 +168,39 @@ async function compile(device) {
   const format = navigator.gpu.getPreferredCanvasFormat();
   const over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
   const targets = [{ format, blend: { color: over, alpha: over } }];
-  const make = (entryPoint) =>
+  const make = (entryPoint, vertex = 'place', output = targets) =>
     device.createRenderPipelineAsync({
       layout: 'auto',
-      vertex: { module, entryPoint: 'place' },
-      fragment: { module, entryPoint, targets },
+      vertex: { module, entryPoint: vertex },
+      fragment: { module, entryPoint, targets: output },
       primitive: { topology: 'triangle-strip' },
     });
-  const [pipeline, external] = await Promise.all([
-    make('image'),
-    make('decoded'),
-  ]);
-  const state = { pipeline, external, format };
+  const state = { format };
+  await Promise.all(
+    [
+      'image',
+      'decoded',
+      'horizontal',
+      'vertical',
+      'blit',
+      'luma',
+      'estimate',
+      'flow',
+      'denoise',
+      'shutter',
+    ].map(async (name) => {
+      const target =
+        name === 'luma'
+          ? 'r8unorm'
+          : name === 'estimate'
+            ? 'rgba16float'
+            : null;
+      state[name] =
+        name === 'image' || name === 'decoded'
+          ? await make(name)
+          : await make(name, 'screen', target ? [{ format: target }] : targets);
+    }),
+  );
   device.lost.then(() => {
     state.lost = true;
   });
@@ -202,7 +245,34 @@ function compositor(device, state, cuts) {
     magFilter: 'linear',
   });
   const slots = [];
-  async function draw({ F, layers }, W, H, canvas) {
+  // Two scratch surfaces per active blur and two unfiltered history frames.
+  // Never feed the temporal result back into itself (trails after a cut).
+  const surfaces = new Map();
+  let last,
+    index = 0;
+  function surface(key, w, h, format = state.format) {
+    let tex = surfaces.get(key);
+    if (tex?.width !== w || tex.height !== h) {
+      tex?.destroy();
+      tex = device.createTexture({
+        size: [w, h],
+        format,
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      surfaces.set(key, tex);
+    }
+    return tex.createView();
+  }
+  function bind(pipeline, resources) {
+    return device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: resources.flatMap((resource, binding) =>
+        resource ? [{ binding, resource }] : [],
+      ),
+    });
+  }
+  async function draw({ F, layers, motion, t, fps, generation }, W, H, canvas) {
     if (ctx?.canvas !== canvas) {
       ctx?.unconfigure();
       ctx = canvas.getContext('webgpu');
@@ -227,6 +297,15 @@ function compositor(device, state, cuts) {
       });
       const angle = (p.rot * Math.PI) / 180;
       const circle = mask === 'circle';
+      // Keep the separable kernel within twelve texels of the centre.
+      const sigma = (layer.sigma * W) / F.w;
+      const divisor = 2 ** Math.max(0, Math.ceil(Math.log2(sigma / 4)));
+      const w = Math.ceil(W / divisor),
+        h = Math.ceil(H / divisor);
+      if (sigma) {
+        slot.a = surface(`a${i}`, w, h);
+        slot.b = surface(`b${i}`, w, h);
+      }
       data.set([
         F.w,
         F.h,
@@ -241,15 +320,15 @@ function compositor(device, state, cuts) {
         circle ? 2 : mask === 'round' ? 1 : 0,
         Math.max(0, rad ?? 24),
         ...(crop || [0, 0, 1, 1]),
-        F.w / W,
-        F.h / H,
+        F.w / w,
+        F.h / h,
         width,
         height,
         ...(layer.clipRect || [0, 0, 1, 1]),
         layer.clipCircle ?? -1,
-        W,
-        H,
-        0,
+        w,
+        h,
+        sigma / divisor,
       ]);
       for (const [j, effect] of fx.entries()) data.set(effect, 28 + 4 * j);
       device.queue.writeBuffer(slot.uniform, 0, data);
@@ -262,17 +341,12 @@ function compositor(device, state, cuts) {
         img instanceof VideoFrame &&
         device.importExternalTexture
       ) {
-        slot.external = device.createBindGroup({
-          layout: state.external.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: slot.uniform } },
-            { binding: 1, resource: sampler },
-            {
-              binding: 3,
-              resource: device.importExternalTexture({ source: img }),
-            },
-          ],
-        });
+        slot.external = bind(state.decoded, [
+          { buffer: slot.uniform },
+          sampler,
+          null,
+          device.importExternalTexture({ source: img }),
+        ]);
         continue;
       }
       const format = cut ? state.format : 'rgba8unorm';
@@ -291,14 +365,11 @@ function compositor(device, state, cuts) {
             GPUTextureUsage.COPY_DST,
         });
         slot.view = slot.tex.createView();
-        slot.group = device.createBindGroup({
-          layout: state.pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: slot.uniform } },
-            { binding: 1, resource: sampler },
-            { binding: 2, resource: slot.view },
-          ],
-        });
+        slot.group = bind(state.image, [
+          { buffer: slot.uniform },
+          sampler,
+          slot.view,
+        ]);
       }
       if (cut) await cuts.layer(img, blur, slot.view);
       else
@@ -309,22 +380,76 @@ function compositor(device, state, cuts) {
         );
     }
     const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [
-        {
-          view: ctx.getCurrentTexture().createView(),
-          loadOp: 'clear',
-          storeOp: 'store',
-        },
-      ],
-    });
-    for (let i = 0; i < layers.length; i++) {
-      const { external, group } = slots[i];
-      pass.setPipeline(external ? state.external : state.pipeline);
-      pass.setBindGroup(0, external || group);
+    const begin = (view) =>
+      encoder.beginRenderPass({
+        colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store' }],
+      });
+    function paint(pass, pipeline, group) {
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
       pass.draw(4);
     }
+    function filter(view, pipeline, resources) {
+      const pass = begin(view);
+      paint(pass, pipeline, bind(pipeline, resources));
+      pass.end();
+    }
+    for (const [i, layer] of layers.entries()) {
+      const slot = slots[i];
+      slot.pipeline = slot.external ? state.decoded : state.image;
+      slot.input = slot.external || slot.group;
+      if (!layer.sigma) continue;
+      const { a, b, uniform } = slot;
+      const first = begin(a);
+      paint(first, slot.pipeline, slot.input);
+      first.end();
+      filter(b, state.horizontal, [{ buffer: uniform }, null, a]);
+      filter(a, state.vertical, [{ buffer: uniform }, null, b]);
+      slot.pipeline = state.blit;
+      slot.input = bind(state.blit, [null, sampler, a]);
+    }
+    const output = ctx.getCurrentTexture().createView();
+    const current = motion ? surface(`frame${index}`, W, H) : output;
+    const pass = begin(current);
+    for (let i = 0; i < layers.length; i++)
+      paint(pass, slots[i].pipeline, slots[i].input);
     pass.end();
+    if (motion) {
+      const scale = Math.max(1, Math.ceil(Math.max(W, H) / 960));
+      const w = Math.ceil(W / scale),
+        h = Math.ceil(H / scale);
+      const gray = surface(`gray${index}`, w, h, 'r8unorm');
+      filter(gray, state.luma, [null, sampler, current]);
+      const ids = layers.map((l) => l.id);
+      if (
+        last &&
+        last.generation === generation &&
+        last.W === W &&
+        last.H === H &&
+        t > last.t &&
+        t - last.t <= 1.5 / fps &&
+        last.ids.length === ids.length &&
+        ids.every((id, i) => id === last.ids[i])
+      ) {
+        const vectors = surface(
+          'vectors',
+          Math.ceil(w / 4),
+          Math.ceil(h / 4),
+          'rgba16float',
+        );
+        filter(vectors, state.estimate, [null, sampler, gray, null, last.gray]);
+        filter(output, state[motion], [
+          null,
+          sampler,
+          motion === 'flow' ? null : current,
+          null,
+          motion === 'denoise' ? last.current : null,
+          vectors,
+        ]);
+      } else filter(output, state.blit, [null, sampler, current]);
+      last = { t, W, H, generation, ids, gray, current };
+      index = 1 - index;
+    } else last = null;
     device.queue.submit([encoder.finish()]);
   }
   return {
@@ -352,6 +477,7 @@ function compositor(device, state, cuts) {
       };
     },
     close() {
+      for (const texture of surfaces.values()) texture.destroy();
       for (const slot of slots) {
         slot.tex?.destroy();
         slot.uniform?.destroy();

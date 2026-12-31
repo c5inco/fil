@@ -201,6 +201,7 @@ export class Player {
   setEdit(edit) {
     const before = this.heard;
     this.edit = edit;
+    this.sharedVideo = null;
     this.generation++;
     const mode = timelineMode(edit);
     if (mode !== this.preview?.mode) {
@@ -673,6 +674,7 @@ export class Player {
   // on its way to a frame, which shows that one meanwhile).
   sync(scrub = false) {
     this.warm();
+    this.sharedVideo = null;
     const want = this.wanted(this.t);
     this.place(want);
     for (const { c, time } of want.values()) {
@@ -688,6 +690,30 @@ export class Player {
   // a camera (wanted) with that camera.
   follow(t) {
     const want = this.wanted(t);
+    // Identical copies of a shot must stay on the very same frame. Playing
+    // four 8K videos for one source can exhaust the hardware decoder.
+    this.sharedVideo = null;
+    if (this.preview?.gpu && want.size > 1) {
+      const clocks = [];
+      for (const { c, on, tie } of want.values()) {
+        if (!on || tie || !isPerson(c) || ramped(c) || c.behind || matteClip(c))
+          continue;
+        const other = clocks.find(
+          (o) =>
+            o.asset === c.asset &&
+            o.at === c.at &&
+            o.dur === c.dur &&
+            (o.in || 0) === (c.in || 0) &&
+            speedOf(o) === speedOf(c),
+        );
+        if (other) {
+          (this.sharedVideo ??= new Map()).set(c.id, other.id);
+          want.delete(c.id);
+        } else clocks.push(c);
+      }
+      for (const w of want.values())
+        w.tie = this.sharedVideo?.get(w.tie) ?? w.tie;
+    }
     this.place(want);
     // How far each video playing is ahead of the clock (behind, below 0), in
     // the edit's seconds (`by`), and how much faster than its speed it's
@@ -1055,7 +1081,9 @@ export class Player {
         this.store.onScreen(c.asset);
         return this.store.imageNow(c.asset) || this.store.posterNow(c.asset);
       }
-      const v = this.videos.get(c.id) || this.videoOf(c, time);
+      const v =
+        this.videos.get(this.sharedVideo?.get(c.id) ?? c.id) ||
+        this.videoOf(c, time);
       this.fill(v);
       if (!v.away && v.readyState >= 2 && v.videoWidth)
         return { img: this.still(v), w: v.videoWidth, h: v.videoHeight };
@@ -1144,6 +1172,7 @@ export class Player {
       if (preview?.gpu && this.held && !this.skip?.size) {
         const stack = videoStack(this.edit, t, this.media, this.screen);
         if (stack?.layers.every(({ img }) => img instanceof VideoFrame)) {
+          stack.generation = this.generation;
           const held = this.held;
           this.held = null;
           this.drawPreview(preview, stack, held, ctx, t, options);

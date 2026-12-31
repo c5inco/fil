@@ -676,18 +676,33 @@ async function render(
       // edges, their mask at the same frame).
       const shown = new Map(),
         mattes = new Map();
+      // Mirrored and graded copies can sample the same decoder surface.
+      // Only borrow it until submission, and never across source times.
+      const shared = timeline && new Map();
       let target;
       for (const s of shotsAt(edit, t)) {
         const c = s.clip;
         // (A placeholder still to be recorded shows nothing.)
         if (c.kind !== 'video' || !c.asset) continue;
         const local = Math.max(0, Math.min(c.dur, t - c.at));
-        const source = reader(c);
-        const frame = await source.at(sourceTime(c, c.at + local));
+        const time = sourceTime(c, c.at + local);
+        const key = shared && !c.cut && !c.html && mediaOf(c);
+        const held = key && shared.get(key);
+        let frame;
+        if (held && held.time === time) frame = held.frame;
+        else {
+          frame = await reader(c).at(time);
+          if (
+            key &&
+            typeof VideoFrame === 'function' &&
+            frame?.img instanceof VideoFrame
+          )
+            shared.set(key, { time, frame });
+        }
         shown.set(c.id, frame);
         if (!target && frame && cuts.has(c.id)) {
           target = frame;
-          if (gpu && !source.clear && !c.cutBg && !c.crop) {
+          if (gpu && !reader(c).clear && !c.cutBg && !c.crop) {
             const [bw] = fitSize(frame.w, frame.h, frameOf(edit.ratio), c.fit);
             try {
               frame.composite = await gpu.layer(
@@ -789,6 +804,7 @@ async function render(
               !base.dip &&
               !mask &&
               !cut &&
+              !stack.layers[0].sigma &&
               !clipRect &&
               clipCircle == null &&
               !p.rot &&
@@ -1048,7 +1064,7 @@ export class Frames {
         direct &&
         !clear &&
         !c.cut &&
-        k === 1 &&
+        Math.max(w, h) <= 8192 &&
         typeof VideoFrame === 'function' &&
         !(await track.getRotation()) &&
         !(await track.getFlip()) &&

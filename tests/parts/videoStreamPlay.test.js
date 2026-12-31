@@ -113,6 +113,33 @@ const edit = () => ({
   ],
 });
 
+test('GPU playback shares synchronized copies but keeps retimed layers independent', () => {
+  const player = new Player({ store: streamingStore() });
+  const timeline = edit();
+  const [base] = timeline.clips;
+  const copy = { ...base, id: 'copy', track: 'v2', ov: true, scale: 0.3 };
+  const slow = { ...copy, id: 'slow', track: 'v3', speed: 0.5 };
+  timeline.tracks.unshift(
+    { id: 'v2', kind: 'video' },
+    { id: 'v3', kind: 'video' },
+  );
+  timeline.clips.push(copy, slow);
+  player.setEdit(timeline);
+  for (const v of player.videos.values())
+    Object.assign(v, {
+      readyState: 2,
+      videoWidth: 7680,
+      videoHeight: 4320,
+      away: false,
+    });
+  player.preview = { gpu: { close() {} } };
+  // Even at time zero, where the retimed copy momentarily coincides.
+  player.follow(0);
+  assert.equal(player.media(copy, 0).img, player.media(base, 0).img);
+  assert.notEqual(player.media(slow, 0).img, player.media(base, 0).img);
+  player.destroy();
+});
+
 test('a video cut off as it plays its file as it comes starts again, not “can’t play”', async () => {
   const store = streamingStore();
   const player = new Player({ store });
