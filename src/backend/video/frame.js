@@ -981,7 +981,12 @@ export function inBox(b, x, y) {
     over everything. `only` (ids): draws just those clips and groups (and
     what they're seen through), on a clear frame, without captions (a
     Lottie's pictures of them). */
-export function drawFrame(ctx, edit, t, { W, H, media, skip, marks, only }) {
+export function drawFrame(
+  ctx,
+  edit,
+  t,
+  { W, H, media, skip, marks, only, base },
+) {
   const F = frameOf(edit.ratio);
   const k = W / F.w;
   ctx.save();
@@ -996,8 +1001,11 @@ export function drawFrame(ctx, edit, t, { W, H, media, skip, marks, only }) {
     ctx.fillStyle = edit.bg || '#000';
     ctx.fillRect(0, 0, W, H);
   }
+  // The accelerated video stack replaces only consecutive bottom shots.
+  // Titles, shapes and captions still use their normal drawing order.
+  if (base) ctx.drawImage(base.canvas, 0, 0);
   ctx.setTransform(k, 0, 0, H / F.h, 0, 0);
-  const shots = shotsAt(edit, t);
+  const shots = base ? base.overlays : shotsAt(edit, t);
   // (A Lottie makes the colour a transition dips through a layer of its
   // own: not in its pictures, `only`.)
   const o = { k, W, media, marks, fps: edit.fps, dips: !only };

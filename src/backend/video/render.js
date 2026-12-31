@@ -26,6 +26,7 @@ import { gifWriter } from './gif.js';
 import { linkFonts } from '../fontLoader.js';
 import { cutBlur, cutsReady, cutLoaded } from './cutout.js';
 import { cutQueue } from './cutQueue.js';
+import { openTimeline, timelineMode, videoStack } from './timelineGpu.js';
 import { matteClip } from './matteCloud.js';
 import { cutFor } from './behind.js';
 import {
@@ -594,7 +595,7 @@ async function render(
   const pictures = new Map();
 
   // From here what's opened is closed whatever happens (the file too).
-  let queue, gpu;
+  let queue, gpu, timeline;
   try {
     await output?.start();
     // A picture that can't be read (a HEIC, a broken file: blank in the
@@ -686,7 +687,17 @@ async function render(
         }
       return { shown, mattes, target };
     };
+    const mode = format === 'mp4' && timelineMode(edit);
+    if (mode) {
+      try {
+        timeline = await orStop(openTimeline(mode, stopped), stopped);
+      } catch (error) {
+        if (stopped()) throw abort();
+        console.warn('WebGPU timeline unavailable', error);
+      }
+    }
     if (
+      !timeline &&
       format === 'mp4' &&
       lanes >= 2 &&
       cuts.size &&
@@ -724,9 +735,28 @@ async function render(
       const { shown, mattes } = queue
         ? await queue.take((mask) => orStop(mask, stopped))
         : await read(i);
+      let base;
+      if (timeline) {
+        const stack = videoStack(
+          edit,
+          t,
+          (c) => !readers.get(c.id)?.clear && shown.get(c.id),
+        );
+        if (stack) {
+          try {
+            base = await timeline.render(stack, W, H);
+          } catch (error) {
+            if (stack.layers.some((l) => l.cut) && !cutLoaded()) throw error;
+            console.warn('WebGPU timeline failed, using normal export', error);
+            timeline.close();
+            timeline = null;
+          }
+        }
+      }
       drawFrame(ctx, edit, t, {
         W,
         H,
+        base,
         media: Object.assign(
           (c) =>
             c.kind === 'image'
@@ -769,6 +799,7 @@ async function render(
   } finally {
     queue?.close();
     gpu?.close();
+    timeline?.close();
     for (const r of readers.values()) r.close();
     for (const p of pictures.values()) p?.img?.close?.();
     sceneBack?.();

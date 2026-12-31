@@ -150,7 +150,7 @@ export async function gpuCuts(stopped) {
     );
     pass.end();
   }
-  function compose(output, blur) {
+  function compose(output, blur, target) {
     device.queue.writeBuffer(params, 0, new Float32Array([w, h, radius, blur]));
     const encoder = device.createCommandEncoder();
     dispatch(
@@ -167,7 +167,7 @@ export async function gpuCuts(stopped) {
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: ctx.getCurrentTexture().createView(),
+          view: target ?? ctx.getCurrentTexture().createView(),
           loadOp: 'clear',
           storeOp: 'store',
         },
@@ -180,26 +180,30 @@ export async function gpuCuts(stopped) {
     device.queue.submit([encoder.finish()]);
   }
   return {
+    device,
     // The layer is good until the next call. Submit all work using the
-    // model's output before releasing it back to LiteRT.
-    async layer(img, blur) {
+    // model's output before releasing it back to LiteRT. A timeline gives
+    // each layer its own texture to keep until all tracks are ready.
+    async layer(img, blur, target) {
       if (runtime.lost) throw new Error('WebGPU device lost');
       device.pushErrorScope('validation');
       device.pushErrorScope('out-of-memory');
       let output;
       try {
-        if (source?.width !== img.width || source.height !== img.height)
-          size(img.width, img.height);
+        const width = img.displayWidth || img.width;
+        const height = img.displayHeight || img.height;
+        if (source?.width !== width || source.height !== height)
+          size(width, height);
         device.queue.copyExternalImageToTexture(
           { source: img },
           { texture: source, premultipliedAlpha: true },
-          [img.width, img.height],
+          [width, height],
         );
         const encoder = device.createCommandEncoder();
         dispatch(encoder, resize);
         device.queue.submit([encoder.finish()]);
         [output] = await model.run(input);
-        compose(output, blur);
+        compose(output, blur, target);
       } finally {
         output?.delete();
         const errors = await Promise.all([
@@ -209,7 +213,7 @@ export async function gpuCuts(stopped) {
         for (const error of errors) if (error) throw new Error(error.message);
       }
       if (runtime.lost) throw new Error('WebGPU device lost');
-      return { canvas, blur };
+      if (!target) return { canvas, blur };
     },
     close() {
       input.delete();

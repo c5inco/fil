@@ -21,6 +21,61 @@ const { MediaStore, sceneKey } =
   await import('../../src/backend/video/media.js');
 const { SCENE_DRAWN } = await import('../../src/backend/video/scene.js');
 
+test('the GPU stack samples retimed video in lane order and leaves the title on top', async () => {
+  const { videoStack } = await import('../../src/backend/video/timelineGpu.js');
+  const clip = { kind: 'video', asset: 'a', at: 0, dur: 5 };
+  const background = { ...clip, id: 'base', track: 'b', cut: 'blur' };
+  const inset = {
+    ...clip,
+    id: 'inset',
+    track: 'i',
+    at: 1,
+    in: 3,
+    speed: 0.5,
+    cut: 'remove',
+  };
+  const title = {
+    kind: 'text',
+    track: 't',
+    id: 'title',
+    text: 'Film',
+    at: 0,
+    dur: 4,
+  };
+  const stack = (order, base = background) =>
+    videoStack(
+      {
+        ratio: '16:9',
+        tracks: order.map((id) => ({
+          id,
+          kind: id === 't' ? 'text' : 'video',
+        })),
+        clips: [inset, title, base],
+      },
+      2,
+      (c, time) => ({ img: { width: 640, height: 360, time }, w: 640, h: 360 }),
+    );
+  const lanes = ['t', 'i', 'b'];
+  const { layers, overlays } = stack(lanes);
+  assert.deepEqual(
+    layers.map((l) => [l.cut, l.img.time]),
+    [
+      ['blur', 2],
+      ['remove', 3.5],
+    ],
+  );
+  assert.deepEqual(
+    overlays.map((s) => s.clip.id),
+    ['title'],
+  );
+  assert.equal(stack(['i', 't', 'b']), null);
+  assert.equal(stack(lanes, { ...background, tm: 'brightness' }), null);
+  assert.equal(
+    stack(lanes, { ...background, cut: null, fx: [{ t: 'grain', v: 12 }] }),
+    null,
+  );
+});
+
 test('audio checks accept delays up to the limit in either direction', async () => {
   const { alike } = await import('../../src/backend/video/soundMatch.js');
   const x = new Float32Array(503);

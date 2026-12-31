@@ -33,6 +33,14 @@ For MP4 exports, this branch can run the existing person model, edge refinement 
 
 The experiment uses one opaque, uncropped video layer per frame, on shots of at least 72 frames that qualify for parallel masks. Custom backdrops, supplied mattes and pixel effects still use the normal compositor. If WebGPU cannot start, Fil keeps its worker path. Compare edges and blur before relying on an export: GPU sampling differs from the preview.
 
+### Try WebGPU playback and multitrack MP4s
+
+In Chrome's console, run `localStorage.setItem('fil.webgpuTimeline', '1')` and reload Fil. To switch back, run `localStorage.removeItem('fil.webgpuTimeline')` and reload. This experiment takes precedence over `fil.webgpuCuts` and works without it. Both are off by default.
+
+While playing or exporting an MP4, Fil can combine up to four opaque video sources with colour effects, keyframed movement, crops, round or circular masks and multiple person cutouts. Titles, shapes and captions still draw on top. The sources must be at most 4096 pixels on each side. Check fine edges, colour and mask shadows: the GPU samples them differently.
+
+Pause and scrub use the usual renderer. So do plain stacks without effects or cutouts, interleaved titles, track mattes, groups with video, unsupported effects such as grain, and cuts with a crop, custom backdrop or graded background blur. For edits above 30 fps without an active cutout, preview stays on the usual renderer when the combined inputs exceed 3840 × 2160 pixels. That avoids repeated frames in heavy previews without slowing MP4 exports.
+
 ## Add your keys
 
 Open **Settings › API keys**. Each provider has a row that says what its key turns on and where to get one. Start with Anthropic: chat, planning and Fil's agents all run on Claude.

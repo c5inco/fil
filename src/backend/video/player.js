@@ -19,6 +19,7 @@ import {
   speedAt,
 } from './speedMap.js';
 import { clipsNear, drawFrame, passesFor, shotsAt } from './frame.js';
+import { openTimeline, timelineMode, videoStack } from './timelineGpu.js';
 import { onCutReady } from './cutout.js';
 import { isMatteId, matteClip, matteOf } from './matteCloud.js';
 import { cutFor, isPerson } from './behind.js';
@@ -166,6 +167,7 @@ export class Player {
     this.voices = new Map(); // clip id → { c, gain, parts, upto, wait }
     this.reading = new Set(); // sounds still being read, heard once they are
     this.canvas = null;
+    this.generation = 0;
     this.raf = 0;
     this.skip = null;
     this.drawn = -1;
@@ -183,6 +185,7 @@ export class Player {
     return () => this.watch.delete(fn);
   }
   attach(canvas) {
+    this.generation++;
     this.canvas = canvas;
     // Drawn again once the segmenter that cuts people out has loaded
     // (cutout.js).
@@ -197,6 +200,22 @@ export class Player {
   setEdit(edit) {
     const before = this.heard;
     this.edit = edit;
+    this.generation++;
+    const mode = timelineMode(edit);
+    if (mode !== this.preview?.mode) {
+      this.releasePreview();
+      if (mode) {
+        const preview = (this.preview = { mode });
+        const stale = () => this.preview !== preview;
+        openTimeline(mode, stale).then(
+          (gpu) => {
+            if (stale()) gpu?.close();
+            else preview.gpu = gpu;
+          },
+          (error) => console.warn('WebGPU preview unavailable', error),
+        );
+      }
+    }
     this.heard = earsOf(edit);
     // Its HTML scenes, so they can be drawn (media.js), and its screen
     // takes' cursors (cursorTrack.js), drawn again once read (and their
@@ -330,6 +349,7 @@ export class Player {
     if (!this.playing) return;
     this.t = Math.max(0, Math.min(this.length, this.now()));
     this.setRate(1);
+    this.generation++;
     this.playing = false;
     cancelAnimationFrame(this.raf);
     clearInterval(this.pumping);
@@ -411,6 +431,7 @@ export class Player {
       it goes on moving, so a video still on its way to a frame isn't sent
       to another until it's there). */
   seek(t, scrub = false) {
+    this.generation++;
     const to = Math.max(0, Math.min(this.length || 0, t));
     if (this.playing) {
       this.t = to;
@@ -1092,6 +1113,10 @@ export class Player {
   draw(t = this.playing ? this.now() : this.t) {
     const cv = this.canvas;
     if (!cv || !this.edit) return;
+    const preview = this.playing && this.preview;
+    // Never accumulate a queue behind the audio clock. The next tick
+    // samples all lanes afresh once this one has been submitted.
+    if (preview?.busy) return;
     const ctx = cv.getContext('2d');
     // Playing, every video brought to its frame now, all at once, and held
     // there for the whole drawing (still): a video out of the page is brought
@@ -1105,18 +1130,54 @@ export class Player {
           if (!v.away && v.readyState >= 2 && v.videoWidth)
             dot().drawImage(v, 0, 0, 1, 1);
       }
-      drawFrame(ctx, this.edit, t, {
+      const options = {
         W: cv.width,
         H: cv.height,
         media: this.media,
         skip: this.skip,
         marks: !this.bare,
-      });
+      };
+      if (preview?.gpu && this.held && !this.skip?.size) {
+        const stack = videoStack(this.edit, t, this.media);
+        if (stack?.layers.every(({ img }) => img instanceof VideoFrame)) {
+          const held = this.held;
+          this.held = null;
+          this.drawPreview(preview, stack, held, ctx, t, options);
+          return;
+        }
+      }
+      drawFrame(ctx, this.edit, t, options);
     } finally {
       for (const f of this.held?.values() || []) f?.close();
       this.held = null;
     }
     if (!this.playing) for (const fn of this.watch) fn();
+  }
+  async drawPreview(preview, stack, held, ctx, t, options) {
+    const generation = this.generation;
+    preview.busy = true;
+    try {
+      options.base = await preview.gpu.render(stack, options.W, options.H);
+    } catch (error) {
+      console.warn('WebGPU preview failed, using normal playback', error);
+      preview.gpu.close();
+      preview.gpu = null;
+    } finally {
+      for (const f of held.values()) f?.close();
+      preview.busy = false;
+      if (this.preview !== preview) preview.gpu?.close();
+    }
+    // Pause, seek, resize and edit changes supersede an in-flight frame.
+    if (
+      generation === this.generation &&
+      this.preview === preview &&
+      this.playing
+    )
+      drawFrame(ctx, this.edit, t, options);
+  }
+  releasePreview() {
+    if (!this.preview?.busy) this.preview?.gpu?.close();
+    this.preview = null;
   }
   // Video `v`'s frame to draw: while a frame's drawn playing, the one it
   // showed as the drawing began (draw), else the video. (The person drawn
@@ -1150,6 +1211,7 @@ export class Player {
 
   destroy() {
     this.gone = true;
+    this.releasePreview();
     this.offCut?.();
     this.offPix?.();
     this.starting = null;
