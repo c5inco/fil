@@ -996,15 +996,16 @@ export function drawFrame(
   if (ctx.filter !== 'none') ctx.filter = 'none';
   // (Cleared first when it's see-through: it stays so on a canvas that
   // can be, as a WebM, a GIF or a Lottie is made.)
-  if (seeThrough(edit.bg) || only) ctx.clearRect(0, 0, W, H);
-  if (!only) {
+  if (seeThrough(edit.bg) || only || base?.presented) ctx.clearRect(0, 0, W, H);
+  if (!only && !base?.presented) {
     ctx.fillStyle = edit.bg || '#000';
     ctx.fillRect(0, 0, W, H);
   }
   // The accelerated video stack replaces only consecutive bottom shots.
   // Titles, shapes and captions still use their normal drawing order.
-  if (base) ctx.drawImage(base.canvas, 0, 0);
+  if (base?.canvas) ctx.drawImage(base.canvas, 0, 0);
   ctx.setTransform(k, 0, 0, H / F.h, 0, 0);
+  if (base?.dip) drawDip(ctx, base, F);
   const shots = base ? base.overlays : shotsAt(edit, t);
   // (A Lottie makes the colour a transition dips through a layer of its
   // own: not in its pictures, `only`.)

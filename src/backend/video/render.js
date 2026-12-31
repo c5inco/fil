@@ -87,6 +87,7 @@ export const RESOLUTIONS = [
   [720, '720p'],
   [1080, '1080p'],
   [2160, '4K'],
+  [4320, '8K'],
 ];
 const RATE = 48000;
 const AUDIO_BITS = 160000;
@@ -95,7 +96,26 @@ export const MIX_S = 60;
 
 /** Bits a second for a clear video of `w` × `h` at `fps`. */
 export const bitrateFor = (w, h, fps) =>
-  Math.round(Math.min(60e6, Math.max(2e6, w * h * fps * 0.16)));
+  Math.round(
+    Math.min(
+      Math.min(w, h) >= 4320 ? 160e6 : 60e6,
+      Math.max(2e6, w * h * fps * 0.16),
+    ),
+  );
+
+const hardware = { hardwareAcceleration: 'prefer-hardware' };
+export async function canExport8k(ratio, fps) {
+  const { w, h } = sizeAt(ratio, 4320);
+  if (Math.max(w, h) > 8192) return false;
+  const mb = await mediabunny();
+  return mb.canEncodeVideo('hevc', {
+    width: w,
+    height: h,
+    bitrate: bitrateFor(w, h, fps),
+    frameRate: fps,
+    ...hardware,
+  });
+}
 
 /** The resolution and bitrates (`bitrate`, and the sound's, `audio`) that
     keep a `length`-second edit within `limit` bytes (the largest file kept),
@@ -107,7 +127,9 @@ export function fitFor(ratio, length, fps, limit, short = 1080) {
   const total = (limit * 8 * 0.85) / Math.max(length, 0.5);
   const audio = total >= AUDIO_BITS + 1e6 ? AUDIO_BITS : 96000;
   const budget = total - audio;
-  const steps = [2160, 1440, 1080, 720, 540, 360].filter((s) => s <= short);
+  const steps = [4320, 2160, 1440, 1080, 720, 540, 360].filter(
+    (s) => s <= short,
+  );
   for (const s of steps) {
     const { w, h } = sizeAt(ratio, s);
     const want = bitrateFor(w, h, fps);
@@ -557,14 +579,21 @@ async function render(
           }),
         })
       : new mb.Output({ format: kind(), target: new mb.BufferTarget() });
-  const video = gif
+  const mode = format === 'mp4' && timelineMode(edit);
+  const encoding = gif
     ? null
-    : new mb.CanvasSource(canvas, {
+    : {
         codec: vcodec,
         quality: new mb.Quality({ bitrate: rate }),
         keyFrameInterval: 2,
+        ...(short === 4320 ? hardware : {}),
         ...(clear ? { alpha: 'keep' } : {}),
-      });
+      };
+  const video = gif
+    ? null
+    : mode
+      ? new mb.VideoSampleSource(encoding)
+      : new mb.CanvasSource(canvas, encoding);
   output?.addVideoTrack(video, {
     frameRate: fps,
     maximumPacketCount: frames + 64,
@@ -589,7 +618,13 @@ async function render(
   const reader = (c, alpha) => {
     let r = readers.get(c.id);
     if (!r)
-      readers.set(c.id, (r = new Frames(mb, store, c, W, H, edit, { alpha })));
+      readers.set(
+        c.id,
+        (r = new Frames(mb, store, c, W, H, edit, {
+          alpha,
+          direct: !!timeline,
+        })),
+      );
     return r;
   };
   const pictures = new Map();
@@ -687,7 +722,6 @@ async function render(
         }
       return { shown, mattes, target };
     };
-    const mode = format === 'mp4' && timelineMode(edit);
     if (mode) {
       try {
         timeline = await orStop(openTimeline(mode, stopped), stopped);
@@ -735,7 +769,7 @@ async function render(
       const { shown, mattes } = queue
         ? await queue.take((mask) => orStop(mask, stopped))
         : await read(i);
-      let base;
+      let base, direct;
       if (timeline) {
         const stack = videoStack(
           edit,
@@ -745,6 +779,22 @@ async function render(
         if (stack) {
           try {
             base = await timeline.render(stack, W, H);
+            // Only skip the 2D stage when the bottom layer covers the
+            // entire background and nothing remains to be drawn over it.
+            const { p, bw, bh, mask, cut, clipRect, clipCircle } =
+              stack.layers[0];
+            direct =
+              !base.overlays.length &&
+              !cap?.on &&
+              !base.dip &&
+              !mask &&
+              !cut &&
+              !clipRect &&
+              clipCircle == null &&
+              !p.rot &&
+              p.op >= 1 &&
+              bw * p.s >= stack.F.w + 2 * Math.abs(p.x) &&
+              bh * p.s >= stack.F.h + 2 * Math.abs(p.y);
           } catch (error) {
             if (stack.layers.some((l) => l.cut) && !cutLoaded()) throw error;
             console.warn('WebGPU timeline failed, using normal export', error);
@@ -753,23 +803,35 @@ async function render(
           }
         }
       }
-      drawFrame(ctx, edit, t, {
-        W,
-        H,
-        base,
-        media: Object.assign(
-          (c) =>
-            c.kind === 'image'
-              ? pictures.get(c.asset)
-              : shown.get(c.id) || null,
-          {
-            matte: (c) => mattes.get(c.id) || null,
-            picture: (id) => pictures.get(id) || null,
-          },
-        ),
-      });
+      if (!direct)
+        drawFrame(ctx, edit, t, {
+          W,
+          H,
+          base,
+          media: Object.assign(
+            (c) =>
+              c.kind === 'image'
+                ? pictures.get(c.asset)
+                : shown.get(c.id) || null,
+            {
+              matte: (c) => mattes.get(c.id) || null,
+              picture: (id) => pictures.get(id) || null,
+            },
+          ),
+        });
       if (out) out.frame(ctx.getImageData(0, 0, W, H).data, 1000 / fps);
-      else await video.add(t, 1 / fps);
+      else if (!mode) await video.add(t, 1 / fps);
+      else {
+        const sample = new mb.VideoSample(direct ? base.canvas : canvas, {
+          timestamp: t,
+          duration: 1 / fps,
+        });
+        try {
+          await video.add(sample);
+        } finally {
+          sample.close();
+        }
+      }
       say(0.05 + (0.93 * (i + 1)) / frames, 'Making frames');
     }
     // Any sound left before the last frame's end.
@@ -900,7 +962,9 @@ export async function codecsFor(
     ? alpha
       ? ['vp9', 'vp8']
       : ['vp9', 'av1', 'vp8']
-    : ['avc', 'hevc', 'vp9', 'av1'];
+    : Math.min(width, height) >= 4320
+      ? ['hevc']
+      : ['avc', 'hevc', 'vp9', 'av1'];
   let vcodec = null;
   if (alpha) {
     for (const c of list)
@@ -940,7 +1004,15 @@ export async function codecsFor(
     the file is see-through (a see-through HTML scene's WebM), its
     see-through parts kept (finer edges' masks), so what's under shows. */
 export class Frames {
-  constructor(mb, store, c, W, H, edit, { alpha = false, start = null } = {}) {
+  constructor(
+    mb,
+    store,
+    c,
+    W,
+    H,
+    edit,
+    { alpha = false, start = null, direct = false } = {},
+  ) {
     this.ready = (async () => {
       // (Its key frames marked where its own file doesn't: keyframes.js.)
       const blob = await (store.seekBlob
@@ -967,18 +1039,30 @@ export class Frames {
       // HEVC with alpha's, which Mediabunny doesn't know of: codecs.js.)
       const clear = alpha || (await trackSeeThrough(track));
       this.clear = clear;
-      this.sink = new mb.CanvasSink(track, {
-        width: Math.max(2, Math.round(w * k)),
-        height: Math.max(2, Math.round(h * k)),
-        fit: 'fill',
-        ...(clear ? { alpha: true } : {}),
-      });
       this.w = w;
       this.h = h;
       // From a moment before its first frame (a transition may start it
       // early), to its end; or from the one frame it's asked for.
       const from = start ?? Math.max(0, (c.in || 0) - 1);
-      this.it = this.sink.canvases(from);
+      if (
+        direct &&
+        !clear &&
+        !c.cut &&
+        k === 1 &&
+        typeof VideoFrame === 'function' &&
+        !(await track.getRotation()) &&
+        !(await track.getFlip()) &&
+        !(await track.hasHighDynamicRange())
+      ) {
+        this.it = new mb.VideoSampleSink(track).samples(from);
+      } else {
+        this.it = new mb.CanvasSink(track, {
+          width: Math.max(2, Math.round(w * k)),
+          height: Math.max(2, Math.round(h * k)),
+          fit: 'fill',
+          ...(clear ? { alpha: true } : {}),
+        }).canvases(from);
+      }
       this.cur = (await this.it.next()).value || null;
       this.next = this.cur ? (await this.it.next()).value || null : null;
       return true;
@@ -988,12 +1072,22 @@ export class Frames {
     if (!(await this.ready) || !this.cur) return null;
     // Forward to the last frame that starts by `time`.
     while (this.next && this.next.timestamp <= time + 1e-4) {
+      this.frame?.close();
+      this.frame = null;
+      this.cur.close?.();
       this.cur = this.next;
+      this.next = null;
       this.next = (await this.it.next()).value || null;
     }
-    return { img: this.cur.canvas, w: this.w, h: this.h };
+    // Samples and their VideoFrame handles have separate lifetimes. A
+    // slowed or held shot reuses both until its next source timestamp.
+    const img = this.cur.canvas ?? (this.frame ??= this.cur.toVideoFrame());
+    return { img, w: this.w, h: this.h };
   }
   close() {
+    this.frame?.close();
+    this.cur?.close?.();
+    this.next?.close?.();
     this.it?.return?.();
     this.input?.dispose?.();
   }

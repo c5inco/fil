@@ -23,6 +23,7 @@ import {
   valueAt,
 } from './frame.js';
 import { matteFor, mattesOf, planOf } from './trackMattes.js';
+import { timelineEnabled } from './timelineEnabled.js';
 import { inv3, isTilted, mapPoint, shotTilt, tiltCss } from './tilt.js';
 import { inEnd } from './anims.js';
 import { isRound, pathPoints, roundPoint, withPoints } from './paths.js';
@@ -212,6 +213,7 @@ export default function Stage({
   const { openMenu } = useUI();
   const wrap = useRef(null);
   const canvas = useRef(null);
+  const screen = useRef(null);
   const mid = useRef(null);
   // Shown full screen.
   const [full, setFull] = useState(false);
@@ -240,16 +242,22 @@ export default function Stage({
     return () => ro.disconnect();
   }, []);
   // Drawn sharp: the screen's pixels, no more than the frame's own (full
-  // screen, as many as the screen has, up to 4K).
+  // screen, as many as the screen has up to the playback limit).
   useLayoutEffect(() => {
     const cv = canvas.current;
     if (!cv || !k) return;
-    const px = drawSize(F, bw, window.devicePixelRatio || 1, full);
+    const px = drawSize(
+      F,
+      bw,
+      window.devicePixelRatio || 1,
+      full,
+      !!screen.current,
+    );
     if (cv.width !== px.w || cv.height !== px.h) {
       cv.width = px.w;
       cv.height = px.h;
     }
-    player.attach(cv);
+    player.attach(cv, screen.current);
   }, [bw, bh, F.w, F.h, player, k, full]);
   useEffect(() => () => player.attach(null), [player]);
 
@@ -1096,6 +1104,14 @@ export default function Stage({
           style={{ width: bw, height: bh }}
         >
           <canvas ref={canvas} style={{ width: bw, height: bh }} />
+          {full && timelineEnabled() && (
+            <canvas
+              ref={screen}
+              className="ve-video-plane"
+              hidden
+              style={{ backgroundColor: edit.bg || '#000' }}
+            />
+          )}
           {/* A clip slipping or a cut rolling: the frames it'll have (SlipPeek.jsx). */}
           {peek && <SlipPeek peek={peek} store={store} fps={fps} />}
           {ghost && (

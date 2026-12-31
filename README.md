@@ -37,9 +37,11 @@ The experiment uses one opaque, uncropped video layer per frame, on shots of at 
 
 In Chrome's console, run `localStorage.setItem('fil.webgpuTimeline', '1')` and reload Fil. To switch back, run `localStorage.removeItem('fil.webgpuTimeline')` and reload. This experiment takes precedence over `fil.webgpuCuts` and works without it. Both are off by default.
 
-While playing or exporting an MP4, Fil can combine up to four opaque video sources with colour effects, keyframed movement, crops, round or circular masks and multiple person cutouts. Titles, shapes and captions still draw on top. The sources must be at most 4096 pixels on each side. Check fine edges, colour and mask shadows: the GPU samples them differently.
+While playing or exporting an MP4, Fil can combine up to four opaque videos with colour effects, keyframed movement, crops, round or circular masks and multiple person cutouts. Wipes, irises, pushes, slides, dissolves and zooms use the same compositor. Fil draws colour dips, flashes, titles, shapes and captions on top. Check fine edges, colour and mask shadows: the GPU samples them differently.
 
-Pause and scrub use the usual renderer. So do plain stacks without effects or cutouts, interleaved titles, track mattes, groups with video, unsupported effects such as grain, and cuts with a crop, custom backdrop or graded background blur. For edits above 30 fps without an active cutout, preview stays on the usual renderer when the combined inputs exceed 3840 × 2160 pixels. That avoids repeated frames in heavy previews without slowing MP4 exports.
+Full-screen playback can draw directly to a WebGPU canvas up to 7680 × 4320. MP4 export offers **8K** when the browser reports HEVC support for the edit's dimensions and frame rate. For opaque, unrotated, unflipped SDR footage at its original size without cutouts, Fil can import decoded frames directly into WebGPU. This avoids a canvas copy in Fil, though the browser may still copy the pixels. While the video editor is open, Fil defers starting new library video conversions to leave the codecs free.
+
+Pause and scrub use the usual renderer. So do plain stacks without effects, transitions or cutouts, interleaved titles, track mattes, groups with video, unsupported effects such as grain, and cuts with a crop, custom backdrop or graded background blur. The GPU accepts up to 8192 pixels per side, or 4096 for cutouts. Outside full screen, preview above 30 fps uses the usual renderer when the combined inputs exceed 3840 × 2160 pixels and no cutout is active.
 
 ## Add your keys
 

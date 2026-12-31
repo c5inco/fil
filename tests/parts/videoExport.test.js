@@ -76,6 +76,102 @@ test('the GPU stack samples retimed video in lane order and leaves the title on 
   );
 });
 
+test('GPU transitions hold the incoming frame and clip in output coordinates at 8K', async () => {
+  const { videoStack } = await import('../../src/backend/video/timelineGpu.js');
+  const { newEdit } = await import('../../src/backend/video/edit.js');
+  const clip = { kind: 'video', track: 'v1', asset: 'a', dur: 2, len: 10 };
+  const stack = (type, t) =>
+    videoStack(
+      {
+        ...newEdit({ ratio: '16:9', fps: 60 }),
+        clips: [
+          { ...clip, id: 'a', at: 0 },
+          { ...clip, id: 'b', at: 2, in: 5, x: 125, trans: { type, dur: 1 } },
+        ],
+      },
+      t,
+      (_, time) => ({
+        img: { displayWidth: 7680, displayHeight: 4320, time },
+        w: 7680,
+        h: 4320,
+      }),
+    );
+  const [a, b] = stack('wipe', 1.75).layers;
+  assert.equal(a.img.time, 1.75);
+  assert.equal(b.img.time, 5);
+  assert.deepEqual(
+    b.clipRect.map((v) => +v.toFixed(3)),
+    [0, 0, 0.146, 1],
+  );
+  assert.ok(Math.abs(stack('iris', 2).layers[1].clipCircle - 0.5) < 1e-6);
+  assert.ok(stack('black', 2).layers[1].dip.a > 0.999);
+  assert.equal(stack('blur', 2), null);
+});
+
+test('direct export keeps held decoder frames alive and releases lookahead on stop', async (t) => {
+  const { Frames } = await import('../../src/backend/video/render.js');
+  const closed = [];
+  const samples = [0, 0.04, 0.08].map((timestamp) => ({
+    timestamp,
+    toVideoFrame: () => ({
+      timestamp,
+      close: () => closed.push(`frame ${timestamp}`),
+    }),
+    close: () => closed.push(`sample ${timestamp}`),
+  }));
+  const track = {
+    codec: 'avc',
+    canDecode: () => true,
+    getDisplayWidth: () => 3840,
+    getDisplayHeight: () => 2160,
+    canBeTransparent: () => false,
+    getRotation: () => 0,
+    getFlip: () => false,
+    hasHighDynamicRange: () => false,
+  };
+  const mb = {
+    Input: class {
+      getPrimaryVideoTrack() {
+        return track;
+      }
+    },
+    BlobSource: class {},
+    VideoSampleSink: class {
+      samples() {
+        return samples.values();
+      }
+    },
+  };
+  if (!globalThis.VideoFrame) {
+    globalThis.VideoFrame = class {};
+    t.after(() => {
+      delete globalThis.VideoFrame;
+    });
+  }
+  const frames = new Frames(
+    mb,
+    { blob: () => new Blob() },
+    { kind: 'video', asset: 'x', at: 0, dur: 2 },
+    3840,
+    2160,
+    {},
+    { direct: true },
+  );
+  const first = await frames.at(0);
+  assert.equal((await frames.at(0.039)).img, first.img);
+  assert.deepEqual(closed, []);
+  assert.equal((await frames.at(0.04)).img.timestamp, 0.04);
+  assert.deepEqual(closed.sort(), ['frame 0', 'sample 0']);
+  frames.close();
+  assert.deepEqual(closed.sort(), [
+    'frame 0',
+    'frame 0.04',
+    'sample 0',
+    'sample 0.04',
+    'sample 0.08',
+  ]);
+});
+
 test('audio checks accept delays up to the limit in either direction', async () => {
   const { alike } = await import('../../src/backend/video/soundMatch.js');
   const x = new Float32Array(503);

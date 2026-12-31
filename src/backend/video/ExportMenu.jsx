@@ -8,6 +8,7 @@ import {
   GIF_SIZES,
   RESOLUTIONS,
   bitrateFor,
+  canExport8k,
   fitFor,
   formatOf,
   renderEdit,
@@ -19,6 +20,7 @@ import {
   troubleSaid,
 } from './render.js';
 import { seeThrough } from './frame.js';
+import { timelineEnabled } from './timelineEnabled.js';
 import { capOf, cuesNow, trackFor } from './captions.js';
 import { downloadCaptions } from './CaptionsPanel.jsx';
 import { LOUDNESS, loudOf } from './loudness.js';
@@ -28,7 +30,7 @@ import { heard as heardClip, mixInfo, soundOf } from './mix.js';
 import { SOUND_KINDS, clock, fileFindings, takesOf } from './soundCheck.js';
 
 /* The video editor's Export (VideoEditor.jsx): the edit made into an MP4
-   in the browser, at 720p, 1080p or 4K, to download, or to keep on the
+   in the browser, at 720p, 1080p, 4K or 8K, to download, or to keep on the
    canvas (as small as the largest file kept needs: a lower resolution or
    bitrate when it must). It's written to disk as it's made (render.js): a
    download into the file the person picks (where the browser asks; else one of
@@ -460,7 +462,7 @@ function ExportPanel({
 }) {
   const cap = capOf(whole);
   const cues = cap?.file ? cuesNow(whole) : [];
-  const [res, setRes] = useState(short);
+  const [selected, setRes] = useState(short);
   // What it's made into: an MP4, a WebM, a GIF or a Lottie.
   const [fmt, setFmt] = useState(fmt0);
   const [gif, setG] = useState(gif0);
@@ -501,6 +503,22 @@ function ExportPanel({
     );
   const len = E.lengthOf(edit);
   const fps = edit.fps || 30;
+  const [hevc, setHevc] = useState(false);
+  useEffect(() => {
+    if (!timelineEnabled()) return;
+    let stale = false;
+    setHevc(false);
+    canExport8k(edit.ratio, fps)
+      .then((ok) => {
+        if (!stale) setHevc(ok);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [edit.ratio, fps]);
+  const max = fmt === 'mp4' && hevc ? 4320 : 2160;
+  const res = Math.min(selected, max);
   const short_ = fmt === 'gif' ? gif.short : res;
   const size = E.sizeAt(edit.ratio, short_);
   const est = sizeFor(bitrateFor(size.w, size.h, fps), len);
@@ -625,7 +643,7 @@ function ExportPanel({
       )}
       {video && (
         <div className="seg ve-res" role="group" aria-label="Resolution">
-          {RESOLUTIONS.map(([v, l]) => (
+          {RESOLUTIONS.filter(([v]) => v <= max).map(([v, l]) => (
             <button
               key={v}
               type="button"

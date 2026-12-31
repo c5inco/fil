@@ -184,9 +184,10 @@ export class Player {
     this.watch.add(fn);
     return () => this.watch.delete(fn);
   }
-  attach(canvas) {
+  attach(canvas, screen = null) {
     this.generation++;
     this.canvas = canvas;
+    this.screen = screen;
     // Drawn again once the segmenter that cuts people out has loaded
     // (cutout.js).
     this.offCut ||= onCutReady(() => !this.playing && this.draw());
@@ -358,6 +359,9 @@ export class Player {
     this.onState?.(false);
     this.onTime?.(this.t);
     this.sync();
+    // A video already at the playhead won't fire seeked to redraw the
+    // paused frame on the stage in place of the live video plane.
+    if (this.screen && !this.screen.hidden) this.draw();
   }
   toggle() {
     return this.playing || this.starting || this.back
@@ -1138,7 +1142,7 @@ export class Player {
         marks: !this.bare,
       };
       if (preview?.gpu && this.held && !this.skip?.size) {
-        const stack = videoStack(this.edit, t, this.media);
+        const stack = videoStack(this.edit, t, this.media, this.screen);
         if (stack?.layers.every(({ img }) => img instanceof VideoFrame)) {
           const held = this.held;
           this.held = null;
@@ -1146,6 +1150,7 @@ export class Player {
           return;
         }
       }
+      if (this.screen) this.screen.hidden = true;
       drawFrame(ctx, this.edit, t, options);
     } finally {
       for (const f of this.held?.values() || []) f?.close();
@@ -1157,7 +1162,12 @@ export class Player {
     const generation = this.generation;
     preview.busy = true;
     try {
-      options.base = await preview.gpu.render(stack, options.W, options.H);
+      options.base = await preview.gpu.render(
+        stack,
+        options.W,
+        options.H,
+        this.screen,
+      );
     } catch (error) {
       console.warn('WebGPU preview failed, using normal playback', error);
       preview.gpu.close();
@@ -1172,8 +1182,10 @@ export class Player {
       generation === this.generation &&
       this.preview === preview &&
       this.playing
-    )
+    ) {
+      if (this.screen) this.screen.hidden = !options.base;
       drawFrame(ctx, this.edit, t, options);
+    }
   }
   releasePreview() {
     if (!this.preview?.busy) this.preview?.gpu?.close();

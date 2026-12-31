@@ -4,11 +4,14 @@ struct Layer {
   look: vec4f,  // opacity, effect count, mask kind and corner radius
   crop: vec4f,
   pixel: vec4f, // reference units per pixel, source dimensions
+  rect: vec4f,  // transition window, in fractions of the output frame
+  iris: vec4f,  // circle radius as a fraction of half the diagonal, output size
   effects: array<vec4f, 16>,
 }
 @group(0) @binding(0) var<uniform> layer: Layer;
 @group(0) @binding(1) var linearClamp: sampler;
 @group(0) @binding(2) var source: texture_2d<f32>;
+@group(0) @binding(3) var video: texture_external;
 
 struct Point {
   @builtin(position) position: vec4f,
@@ -95,7 +98,8 @@ fn distanceToMask(p: vec2f) -> f32 {
   return length(max(q,vec2f(0))) + min(max(q.x,q.y),0.0) - corner;
 }
 
-fn finish(p: vec2f, sample: vec4f) -> vec4f {
+fn finish(point: Point, sample: vec4f) -> vec4f {
+  let p = point.local;
   let color = grade(sample.rgb/max(0.0001,sample.a));
   var alpha = layer.look.x * sample.a;
   var shadow = 0.0;
@@ -109,7 +113,15 @@ fn finish(p: vec2f, sample: vec4f) -> vec4f {
     // Approximate the stage's blurred black silhouette under the mask.
     shadow = layer.look.x * mix(0.32/(1.0 + exp(1.7*soft)), 1.0, coverage);
   }
-  return vec4f(color*alpha, alpha+shadow*(1.0-alpha));
+  // Clip the shadow too, in stage coordinates even when the shot moves.
+  let size = layer.iris.yz;
+  let xy = point.position.xy;
+  let edge = min(xy - layer.rect.xy*size, layer.rect.zw*size - xy);
+  var coverage = saturate(min(edge.x,edge.y)+0.5);
+  if layer.iris.x >= 0.0 {
+    coverage *= saturate(0.5 + layer.iris.x*length(size)*0.5 - length(xy-size*0.5));
+  }
+  return coverage * vec4f(color*alpha, alpha+shadow*(1.0-alpha));
 }
 
 fn uv(p: vec2f) -> vec2f {
@@ -131,7 +143,20 @@ fn small() -> bool {
               textureSampleLevel(source,linearClamp,uv(p.local+d),0) +
               textureSampleLevel(source,linearClamp,uv(p.local-f),0) +
               textureSampleLevel(source,linearClamp,uv(p.local+f),0);
-    return finish(p.local, sum*0.25);
+    return finish(p, sum*0.25);
   }
-  return finish(p.local,textureSampleLevel(source,linearClamp,uv(p.local),0));
+  return finish(p,textureSampleLevel(source,linearClamp,uv(p.local),0));
+}
+
+@fragment fn decoded(p: Point) -> @location(0) vec4f {
+  if small() {
+    let d = layer.pixel.xy * 0.25;
+    let f = d * vec2f(1,-1);
+    let sum = textureSampleBaseClampToEdge(video,linearClamp,uv(p.local-d)) +
+              textureSampleBaseClampToEdge(video,linearClamp,uv(p.local+d)) +
+              textureSampleBaseClampToEdge(video,linearClamp,uv(p.local-f)) +
+              textureSampleBaseClampToEdge(video,linearClamp,uv(p.local+f));
+    return finish(p, sum*0.25);
+  }
+  return finish(p,textureSampleBaseClampToEdge(video,linearClamp,uv(p.local)));
 }

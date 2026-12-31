@@ -6,6 +6,7 @@ import { hasBack } from './fitBack.js';
 import { matteClip } from './matteCloud.js';
 import { isScreen } from './screenFx.js';
 import { planOf } from './trackMattes.js';
+import { timelineEnabled } from './timelineEnabled.js';
 
 // Ordered like the cases in timeline.wgsl. Never drop an unsupported look.
 const looks = [
@@ -30,23 +31,20 @@ const looks = [
 ];
 
 export function timelineMode(edit) {
-  try {
-    if (!navigator.gpu || localStorage.getItem('fil.webgpuTimeline') !== '1')
-      return null;
-  } catch {
-    return null;
-  }
+  if (!timelineEnabled()) return null;
   const videos = edit.clips.filter((c) => c.kind === 'video' && c.asset);
   if (videos.some((c) => c.cut && !c.cutBg && !c.crop && !matteClip(c)))
     return 'cuts';
-  return videos.some((c) => c.fx?.some((e) => !e.off && looks.includes(e.t)))
+  return videos.some(
+    (c) => c.trans?.type || c.fx?.some((e) => !e.off && looks.includes(e.t)),
+  )
     ? 'layers'
     : null;
 }
 
 // Only flatten a contiguous stack. A matte or a title behind a person can
 // reach back into a lower lane, so keep the entire frame on Fil in that case.
-export function videoStack(edit, t, media) {
+export function videoStack(edit, t, media, screen) {
   const shots = shotsAt(edit, t);
   if (planOf(edit, shots) || shots.some((s) => s.clip.behind)) return null;
   const F = frameOf(edit.ratio),
@@ -64,9 +62,7 @@ export function videoStack(edit, t, media) {
       hasBack(c) ||
       matteClip(c) ||
       c.cutBg ||
-      shot.clipRect ||
-      shot.clipCircle != null ||
-      shot.dip ||
+      layers.at(-1)?.dip ||
       shot.streak ||
       p.rx ||
       p.ry ||
@@ -75,8 +71,7 @@ export function videoStack(edit, t, media) {
       p.mask != null ||
       p.reveal < 1 ||
       p.draw < 1 ||
-      p.s <= 0.001 ||
-      p.op <= 0.002
+      p.s <= 0.001
     )
       return null;
     const fx = [];
@@ -98,7 +93,13 @@ export function videoStack(edit, t, media) {
     const { img, w, h } = frame;
     const width = img.displayWidth || img.width,
       height = img.displayHeight || img.height;
-    if (!(width > 0 && height > 0 && Math.max(width, height) <= 4096))
+    if (
+      !(
+        width > 0 &&
+        height > 0 &&
+        Math.max(width, height) <= (c.cut ? 4096 : 8192)
+      )
+    )
       return null;
     const [bw, bh] = fitSize(...shownOf(c, w, h), F, c.fit);
     layers.push({
@@ -110,23 +111,27 @@ export function videoStack(edit, t, media) {
       crop,
       fx,
       p,
+      clipRect: shot.clipRect,
+      clipCircle: shot.clipCircle,
+      dip: shot.dip,
       cut: c.cut,
       blur: cutBlur(c, width / bw),
       mask: c.cut === 'remove' ? null : c.mask,
       rad: c.rad,
     });
   }
-  if (!layers.some((l) => l.cut)) {
-    if (!layers.some((l) => l.fx.length)) return null;
-    // Above one UHD frame of inputs, high-rate colour-only playback
-    // can repeat source frames even at 60 stage draws per second.
-    if (
-      media.live &&
-      edit.fps > 30 &&
-      layers.reduce((sum, l) => sum + l.width * l.height, 0) > 3840 * 2160
-    )
-      return null;
-  }
+  if (!layers.some((l, i) => l.cut || l.fx.length || shots[i].clip.trans?.type))
+    return null;
+  // Without a direct presentation surface the extra Canvas2D copy can
+  // cause repeated frames on high-rate, colour-only stacks.
+  if (
+    media.live &&
+    !screen &&
+    edit.fps > 30 &&
+    !layers.some((l) => l.cut) &&
+    layers.reduce((sum, l) => sum + l.width * l.height, 0) > 3840 * 2160
+  )
+    return null;
   const overlays = shots.slice(layers.length);
   if (overlays.some((s) => s.clip.kind === 'video')) return null;
   return { F, layers, overlays };
@@ -141,13 +146,18 @@ async function compile(device) {
   const format = navigator.gpu.getPreferredCanvasFormat();
   const over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
   const targets = [{ format, blend: { color: over, alpha: over } }];
-  const pipeline = await device.createRenderPipelineAsync({
-    layout: 'auto',
-    vertex: { module, entryPoint: 'place' },
-    fragment: { module, entryPoint: 'image', targets },
-    primitive: { topology: 'triangle-strip' },
-  });
-  const state = { pipeline, format };
+  const make = (entryPoint) =>
+    device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'place' },
+      fragment: { module, entryPoint, targets },
+      primitive: { topology: 'triangle-strip' },
+    });
+  const [pipeline, external] = await Promise.all([
+    make('image'),
+    make('decoded'),
+  ]);
+  const state = { pipeline, external, format };
   device.lost.then(() => {
     state.lost = true;
   });
@@ -185,15 +195,23 @@ export async function openTimeline(mode, stopped) {
 }
 
 function compositor(device, state, cuts) {
-  const canvas = new OffscreenCanvas(2, 2);
-  const ctx = canvas.getContext('webgpu');
-  ctx.configure({ device, format: state.format, alphaMode: 'premultiplied' });
+  const offscreen = new OffscreenCanvas(2, 2);
+  let ctx;
   const sampler = device.createSampler({
     minFilter: 'linear',
     magFilter: 'linear',
   });
   const slots = [];
-  async function draw({ F, layers }, W, H) {
+  async function draw({ F, layers }, W, H, canvas) {
+    if (ctx?.canvas !== canvas) {
+      ctx?.unconfigure();
+      ctx = canvas.getContext('webgpu');
+      ctx.configure({
+        device,
+        format: state.format,
+        alphaMode: 'premultiplied',
+      });
+    }
     if (canvas.width !== W || canvas.height !== H) {
       canvas.width = W;
       canvas.height = H;
@@ -201,7 +219,7 @@ function compositor(device, state, cuts) {
     for (const [i, layer] of layers.entries()) {
       const { img, width, height, bw, bh, p, cut, blur, crop, mask, rad, fx } =
         layer;
-      const slot = (slots[i] ??= { data: new Float32Array(20 + FX_MAX * 4) });
+      const slot = (slots[i] ??= { data: new Float32Array(28 + FX_MAX * 4) });
       const { data } = slot;
       slot.uniform ??= device.createBuffer({
         size: data.byteLength,
@@ -218,7 +236,7 @@ function compositor(device, state, cuts) {
         bh * p.s,
         Math.cos(angle),
         Math.sin(angle),
-        Math.min(1, p.op),
+        p.op > 0.002 ? Math.min(1, p.op) : 0,
         fx.length,
         circle ? 2 : mask === 'round' ? 1 : 0,
         Math.max(0, rad ?? 24),
@@ -227,11 +245,36 @@ function compositor(device, state, cuts) {
         F.h / H,
         width,
         height,
+        ...(layer.clipRect || [0, 0, 1, 1]),
+        layer.clipCircle ?? -1,
+        W,
+        H,
+        0,
       ]);
-      for (const [j, effect] of fx.entries()) data.set(effect, 20 + 4 * j);
+      for (const [j, effect] of fx.entries()) data.set(effect, 28 + 4 * j);
       device.queue.writeBuffer(slot.uniform, 0, data);
-      // Reuse each lane's texture and bindings across frames, whether
-      // it takes a held playback frame or the export reader's canvas.
+      // The caller holds the decoder surface until submission. The import
+      // expires with that frame, unlike the reusable cutout texture below.
+      slot.external = null;
+      if (
+        !cut &&
+        typeof VideoFrame === 'function' &&
+        img instanceof VideoFrame &&
+        device.importExternalTexture
+      ) {
+        slot.external = device.createBindGroup({
+          layout: state.external.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: slot.uniform } },
+            { binding: 1, resource: sampler },
+            {
+              binding: 3,
+              resource: device.importExternalTexture({ source: img }),
+            },
+          ],
+        });
+        continue;
+      }
       const format = cut ? state.format : 'rgba8unorm';
       if (
         slot.tex?.width !== width ||
@@ -275,21 +318,22 @@ function compositor(device, state, cuts) {
         },
       ],
     });
-    pass.setPipeline(state.pipeline);
     for (let i = 0; i < layers.length; i++) {
-      pass.setBindGroup(0, slots[i].group);
+      const { external, group } = slots[i];
+      pass.setPipeline(external ? state.external : state.pipeline);
+      pass.setBindGroup(0, external || group);
       pass.draw(4);
     }
     pass.end();
     device.queue.submit([encoder.finish()]);
   }
   return {
-    async render(stack, W, H) {
+    async render(stack, W, H, screen) {
       if (state.lost) throw new Error('WebGPU device lost');
       device.pushErrorScope('validation');
       device.pushErrorScope('out-of-memory');
       try {
-        await draw(stack, W, H);
+        await draw(stack, W, H, screen || offscreen);
       } finally {
         const errors = await Promise.all([
           device.popErrorScope(),
@@ -298,7 +342,14 @@ function compositor(device, state, cuts) {
         for (const e of errors) if (e) throw new Error(e.message);
       }
       if (state.lost) throw new Error('WebGPU device lost');
-      return { canvas, overlays: stack.overlays };
+      // Full screen: present the GPU surface below a transparent title
+      // canvas rather than copying the entire output through Canvas2D.
+      return {
+        canvas: screen ? null : offscreen,
+        presented: !!screen,
+        overlays: stack.overlays,
+        dip: stack.layers.at(-1).dip,
+      };
     },
     close() {
       for (const slot of slots) {
@@ -306,7 +357,7 @@ function compositor(device, state, cuts) {
         slot.uniform?.destroy();
       }
       cuts?.close();
-      ctx.unconfigure();
+      ctx?.unconfigure();
     },
   };
 }

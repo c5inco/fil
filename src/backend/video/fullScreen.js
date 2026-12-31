@@ -2,10 +2,6 @@
    with the Fullscreen API (Safari's webkit one where that's all there
    is), and how sharp its picture is drawn there. */
 
-// Full screen, the picture is drawn at most this large (4K: its long side,
-// its short side).
-const MOST = [3840, 2160];
-
 /** Whether this browser can show an element full screen (an iPhone's
     Safari can't). */
 export const canFull = (doc = globalThis.document) =>
@@ -51,15 +47,15 @@ export function onFull(fn, doc = globalThis.document) {
 /** The stage canvas's pixels for frame `F` (the edit's own size) shown
     `bw` CSS pixels wide on a screen of `dpr` pixels to one: on the page,
     the screen's pixels up to twice as many, no more than its own size;
-    `full` screen, every one of the screen's, up to its own size `dpr`
-    times, and no more than 4K. */
-export function drawSize(F, bw, dpr = 1, full = false) {
+    `full` screen, fit the display up to 4K (8K on the WebGPU timeline). */
+export function drawSize(F, bw, dpr = 1, full = false, gpu = false) {
+  const [long, short] = gpu ? [7680, 4320] : [3840, 2160];
   const s = full
     ? Math.min(
         (bw * dpr) / F.w,
-        dpr,
-        MOST[0] / Math.max(F.w, F.h),
-        MOST[1] / Math.min(F.w, F.h),
+        gpu ? 4 : dpr,
+        long / Math.max(F.w, F.h),
+        short / Math.min(F.w, F.h),
       )
     : Math.min(1, (bw * Math.min(2, dpr)) / F.w);
   return {
