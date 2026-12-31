@@ -1449,30 +1449,72 @@ export async function madeMatch(
   const bad = [];
   let judged = 0;
   try {
+    // Clips checked over the same seconds share a reference mix. When
+    // removing a clip can change another's timing or add sounds (split
+    // edits, restored words, clicks), keep making both mixes from scratch.
+    const simple = earsOf(edit) === edit;
+    const groups = new Map();
     for (const w of wins) {
+      const key = simple ? `${w.from}:${w.to}` : w;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(w);
+    }
+    for (const group of groups.values()) {
       if (stopped()) break;
-      let got;
-      try {
-        const rest = {
-          ...edit,
-          clips: edit.clips.filter((c) => c.id !== w.clip),
-        };
-        got = await Promise.all([
-          made.stretch(w.from, w.to, RATE),
-          mixSound(edit, store, w.from, w.to, plan, asMeant),
-          mixSound(rest, store, w.from, w.to, plan, asMeant),
-        ]);
-      } catch {
-        continue;
+      const { from, to } = group[0];
+      const mix = async (clips) =>
+        lowOf(
+          await mixSound({ ...edit, clips }, store, from, to, plan, asMeant),
+          RATE,
+        );
+      const read = async () => lowOf(await made.stretch(from, to, RATE), RATE);
+      const record = (w, j) => {
+        if (!j.verdict) return;
+        judged++;
+        if (j.verdict !== 'ok') bad.push({ ...w, ...j });
+      };
+      if (group.length > 1) {
+        try {
+          // Render each checked clip once with the whole edit's ducking
+          // plan. Only keep the short mono references, one interval at a time.
+          const got = await read();
+          const parts = new Map(group.map((w) => [w.clip, null]));
+          const rest = edit.clips.filter((c) => !parts.has(c.id));
+          const total = new Float64Array(await mix(rest));
+          for (const c of edit.clips) {
+            if (stopped()) break;
+            if (!parts.has(c.id)) continue;
+            const part = await mix([c]);
+            parts.set(c.id, part);
+            for (let i = 0; i < total.length; i++) total[i] += part[i];
+          }
+          if (stopped()) break;
+          const without = new Float32Array(total.length);
+          for (const w of group) {
+            const part = parts.get(w.clip);
+            for (let i = 0; i < total.length; i++)
+              without[i] = total[i] - part[i];
+            record(w, judge(got, total, without));
+          }
+          continue;
+        } catch {
+          // Retry separately so one failed read doesn't skip the whole group.
+        }
       }
-      const j = judge(
-        lowOf(got[0], RATE),
-        lowOf(got[1], RATE),
-        lowOf(got[2], RATE),
-      );
-      if (!j.verdict) continue;
-      judged++;
-      if (j.verdict !== 'ok') bad.push({ ...w, ...j });
+      for (const w of group) {
+        if (stopped()) break;
+        try {
+          const rest = edit.clips.filter((c) => c.id !== w.clip);
+          const [got, mixed, without] = await Promise.all([
+            read(),
+            mix(edit.clips),
+            mix(rest),
+          ]);
+          record(w, judge(got, mixed, without));
+        } catch {
+          continue;
+        }
+      }
     }
   } finally {
     made.close();

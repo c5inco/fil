@@ -15,11 +15,89 @@ globalThis.cancelAnimationFrame = () => {};
 globalThis.fetch = async () =>
   new Response(new Blob([new Uint8Array(10)], { type: 'video/mp4' }));
 
-const { codecsFor, renderEdit } =
+const { codecsFor, madeMatch, renderEdit } =
   await import('../../src/backend/video/render.js');
 const { MediaStore, sceneKey } =
   await import('../../src/backend/video/media.js');
 const { SCENE_DRAWN } = await import('../../src/backend/video/scene.js');
+
+test('audio checks accept delays up to the limit in either direction', async () => {
+  const { alike } = await import('../../src/backend/video/soundMatch.js');
+  const x = new Float32Array(503);
+  x[120] = 1;
+  for (const lag of [0, 5, 40]) {
+    for (const shift of [-lag - 1, -lag, 0, lag, lag + 1]) {
+      const y = new Float32Array(517);
+      y[120 + shift] = 1;
+      assert.equal(alike(x, y, lag), Math.abs(shift) <= lag ? 1 : 0);
+    }
+  }
+});
+
+test('checking simultaneous sounds still identifies the omitted clip', async (t) => {
+  // Two equally loud, distinct signals. This mixer only needs to sum
+  // full-length, unity-gain clips already aligned to the check window.
+  const signal = (data) => ({ duration: 2, getChannelData: () => data });
+  const a = Float32Array.from({ length: 96000 }, (_, i) => Math.sin(i * 0.1));
+  const b = a.map((_, i) => Math.cos(i * 0.23));
+  globalThis.OfflineAudioContext = class {
+    data = new Float32Array(a.length);
+    createBufferSource() {
+      const { data } = this;
+      return {
+        playbackRate: {},
+        connect: (g) => g,
+        start() {
+          const d = this.buffer.getChannelData(0);
+          for (let i = 0; i < d.length; i++) data[i] += d[i];
+        },
+      };
+    }
+    createGain() {
+      return {
+        connect() {},
+        gain: {
+          cancelScheduledValues() {},
+          setValueAtTime() {},
+          linearRampToValueAtTime() {},
+        },
+      };
+    }
+    startRendering() {
+      return signal(this.data);
+    }
+  };
+  t.after(() => {
+    delete globalThis.OfflineAudioContext;
+  });
+  const edit = {
+    tracks: [{ id: 'a1', kind: 'audio' }],
+    clips: ['a', 'b'].map((id) => ({
+      id,
+      asset: id,
+      kind: 'audio',
+      track: 'a1',
+      at: 0,
+      dur: 2.6,
+    })),
+  };
+  const store = {
+    stretch: async (id, at) => ({ at, buf: signal(id === 'a' ? a : b) }),
+    madeSound: async (data) => ({
+      stretch: async () => signal(data),
+      close() {},
+    }),
+  };
+  const both = await madeMatch(
+    edit,
+    store,
+    a.map((x, i) => x + b[i]),
+  );
+  assert.deepEqual(both, { judged: 2, of: 2, unlike: [] });
+  const missing = await madeMatch(edit, store, b);
+  assert.equal(missing.judged, 2);
+  assert.equal(missing.unlike.find((w) => w.clip === 'a')?.verdict, 'missing');
+});
 
 test('cutouts keep frame order and fall back without losing queued frames', async (t) => {
   const { cutQueue } = await import('../../src/backend/video/cutQueue.js');

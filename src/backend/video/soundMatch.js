@@ -143,23 +143,51 @@ export const dbOf = (x) => {
 export function alike(x, y, lag = Math.round(LAG * LOW)) {
   const n = Math.min(x.length, y.length);
   if (n < 2 * lag + 16) return 0;
-  let best = -1;
-  for (let l = -lag; l <= lag; l++) {
-    let xy = 0,
-      xx = 0,
-      yy = 0;
-    const i0 = Math.max(0, -l),
-      i1 = Math.min(n, n - l);
-    for (let i = i0; i < i1; i++) {
-      const a = x[i],
-        b = y[i + l];
-      xy += a * b;
-      xx += a * a;
-      yy += b * b;
-    }
+  let best = 0;
+  function score(xx, yy, xy) {
     if (xx > 0 && yy > 0) best = Math.max(best, xy / Math.sqrt(xx * yy));
   }
-  return Math.max(0, best);
+  // Test two adjacent delays together. The shorter overlap shares all but
+  // the last sample of the longer one's first channel.
+  function delays(a, b, l) {
+    for (; l < lag; l += 2) {
+      let xx = 0,
+        yy = 0,
+        xy = 0,
+        zz = 0,
+        xz = 0;
+      for (let i = 0; i < n - l - 1; i++) {
+        const u = a[i],
+          v = b[i + l],
+          w = b[i + l + 1];
+        xx += u * u;
+        yy += v * v;
+        xy += u * v;
+        zz += w * w;
+        xz += u * w;
+      }
+      score(xx, zz, xz);
+      const u = a[n - l - 1],
+        v = b[n - 1];
+      score(xx + u * u, yy + v * v, xy + u * v);
+    }
+    if (l === lag) {
+      let xx = 0,
+        yy = 0,
+        xy = 0;
+      for (let i = 0; i < n - l; i++) {
+        const u = a[i],
+          v = b[i + l];
+        xx += u * u;
+        yy += v * v;
+        xy += u * v;
+      }
+      score(xx, yy, xy);
+    }
+  }
+  delays(x, y, 0);
+  delays(y, x, 1);
+  return best;
 }
 
 /** What one window says: the made sound `made`, the mix with the clip
