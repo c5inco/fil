@@ -1,6 +1,7 @@
 import { loadCursor } from './cursorTrack.js';
 import {
   endOf,
+  frameOf,
   isFreeze,
   isSceneId,
   lengthOf,
@@ -14,6 +15,7 @@ import { putRate, ramped, soundAt, soundTimeAt } from './speedMap.js';
 import { capOf, getTrack } from './captions.js';
 import {
   drawFrame,
+  fitSize,
   fontNamesOf,
   fontsOf,
   mostScale,
@@ -22,7 +24,7 @@ import {
 } from './frame.js';
 import { gifWriter } from './gif.js';
 import { linkFonts } from '../fontLoader.js';
-import { cutsReady } from './cutout.js';
+import { cutBlur, cutsReady, cutLoaded } from './cutout.js';
 import { cutQueue } from './cutQueue.js';
 import { matteClip } from './matteCloud.js';
 import { cutFor } from './behind.js';
@@ -592,7 +594,7 @@ async function render(
   const pictures = new Map();
 
   // From here what's opened is closed whatever happens (the file too).
-  let queue;
+  let queue, gpu;
   try {
     await output?.start();
     // A picture that can't be read (a HEIC, a broken file: blank in the
@@ -644,9 +646,27 @@ async function render(
         // (A placeholder still to be recorded shows nothing.)
         if (c.kind !== 'video' || !c.asset) continue;
         const local = Math.max(0, Math.min(c.dur, t - c.at));
-        const frame = await reader(c).at(sourceTime(c, c.at + local));
+        const source = reader(c);
+        const frame = await source.at(sourceTime(c, c.at + local));
         shown.set(c.id, frame);
-        if (!target && cuts.has(c.id)) target = frame;
+        if (!target && frame && cuts.has(c.id)) {
+          target = frame;
+          if (gpu && !source.clear && !c.cutBg && !c.crop) {
+            const [bw] = fitSize(frame.w, frame.h, frameOf(edit.ratio), c.fit);
+            try {
+              frame.composite = await gpu.layer(
+                frame.img,
+                cutBlur(c, frame.img.width / bw),
+              );
+            } catch (error) {
+              // The original frame is still available to the regular compositor.
+              if (!cutLoaded()) throw error;
+              console.warn('WebGPU cutout failed, using MediaPipe', error);
+              gpu.close();
+              gpu = null;
+            }
+          }
+        }
         const mc = matteClip(cutFor(edit, c));
         if (mc)
           mattes.set(
@@ -672,8 +692,24 @@ async function render(
       cuts.size &&
       typeof OffscreenCanvas !== 'undefined' &&
       typeof createImageBitmap === 'function'
-    )
-      queue = cutQueue(lanes, read, frames);
+    ) {
+      // Opt in per browser. The model is the same, but GPU resampling and
+      // blur differ slightly from the preview and the worker implementation.
+      try {
+        if (
+          navigator.gpu &&
+          localStorage.getItem('fil.webgpuCuts') === '1' &&
+          media.some((c) => cuts.has(c.id) && !c.cutBg)
+        ) {
+          const { gpuCuts } = await import('./cutGpu.js');
+          gpu = await orStop(gpuCuts(stopped), stopped);
+        }
+      } catch (error) {
+        if (stopped()) throw abort();
+        console.warn('WebGPU cutouts unavailable', error);
+      }
+      if (!gpu) queue = cutQueue(lanes, read, frames);
+    }
     // Sound mixed up to here (seconds).
     let mixed = 0;
     for (let i = 0; i < frames; i++) {
@@ -732,6 +768,7 @@ async function render(
     throw e;
   } finally {
     queue?.close();
+    gpu?.close();
     for (const r of readers.values()) r.close();
     for (const p of pictures.values()) p?.img?.close?.();
     sceneBack?.();
@@ -898,6 +935,7 @@ export class Frames {
       // (See-through where its file is: a WebM's alpha, ProRes 4444's, or
       // HEVC with alpha's, which Mediabunny doesn't know of: codecs.js.)
       const clear = alpha || (await trackSeeThrough(track));
+      this.clear = clear;
       this.sink = new mb.CanvasSink(track, {
         width: Math.max(2, Math.round(w * k)),
         height: Math.max(2, Math.round(h * k)),

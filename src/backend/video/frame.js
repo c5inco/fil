@@ -33,7 +33,7 @@ import {
   pixelsNow,
 } from '../fxRender.js';
 import { depthAt, drawTilted, isTilted, perspOf, shotTilt } from './tilt.js';
-import { CUT_BLUR, cutBack, cutLayer } from './cutout.js';
+import { cutBlur, cutBack, cutLayer } from './cutout.js';
 import { drawBack, hasBack } from './fitBack.js';
 import { liftedFrame } from './liftFill.js';
 import { lumaOf, planOf } from './trackMattes.js';
@@ -1703,6 +1703,7 @@ function drawMedia(
           else g.drawImage(mi, -bw / 2, -bh / 2, bw, bh);
         }
       : undefined;
+    const original = !k && !c.lift && cw === iw && ch === ih;
     const got = cutLayer(
       c,
       cw,
@@ -1713,9 +1714,10 @@ function drawMedia(
       },
       {
         key: `${c.asset}:${Math.round(time * 1000)}:${k || ''}`,
-        blur: (c.cutBlur ?? CUT_BLUR) * (cw / bw),
+        blur: cutBlur(c, cw / bw),
         mask,
-        prepared: !k && !c.lift && cw === iw && ch === ih ? m.prepared : null,
+        prepared: original ? m.prepared : null,
+        composite: original ? m.composite : null,
         picture: c.cutBg?.asset ? picture?.(c.cutBg.asset) : undefined,
         quick: !!quick?.(),
         // (Who's cut out found without its look.)

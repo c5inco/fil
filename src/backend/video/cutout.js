@@ -23,7 +23,7 @@
    waits for it first (cutsReady). */
 
 const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1';
-const MODEL = '/models/selfie_segmenter_landscape.tflite';
+export const MODEL = '/models/selfie_segmenter_landscape.tflite';
 export const CUTS = [
   ['blur', 'Blur'],
   ['remove', 'Remove'],
@@ -31,6 +31,8 @@ export const CUTS = [
 export const CUT_IDS = CUTS.map(([v]) => v);
 // How blurred a background is to start with, in frame pixels.
 export const CUT_BLUR = 28;
+export const cutBlur = (c, scale) =>
+  c.cut === 'blur' ? Math.max(1, (c.cutBlur ?? CUT_BLUR) * scale) : 0;
 // The segmenter reads frames this big at most (its model reads 256 × 144).
 const SIDE = 512;
 // How sure it must be that a pixel is the person: under LO not at all,
@@ -39,8 +41,8 @@ const LO = 0.35,
   HI = 0.65;
 // Masks are drawn along the picture's edges this big at most; as a camera
 // shows it live, this big.
-const MASK_SIDE = 720,
-  LIVE_SIDE = 360;
+const MASK_SIDE = 720;
+const LIVE_SIDE = 360;
 /** A clip's own backdrop behind a person cut out, as kept: { c: '#rrggbb' }, a
     colour; { c, c2 }, a gradient from the top down; { asset, name }, a
     picture; undefined when it isn't one. */
@@ -221,13 +223,20 @@ export function refineMask(
   return q;
 }
 
+// Keep the two implementations on the same grid, including portrait shots.
+export function guideSize(w, h, side = MASK_SIDE) {
+  const k = Math.min(1, side / Math.max(w, h));
+  const rw = Math.max(2, Math.round(w * k)),
+    rh = Math.max(2, Math.round(h * k));
+  // A window about as wide as a model pixel, drawn up.
+  return [rw, rh, Math.max(1, Math.round(Math.max(rw / 256, rh / 144) * 0.8))];
+}
+
 /** Mask canvas `mask` (the segmenter's, its alpha) drawn again along the
     edges of `src` (`w` × `h`): a canvas of its alpha (`into` when given), up
     to `side` big. */
 function refined(mask, src, w, h, side = MASK_SIDE, into = null) {
-  const k = Math.min(1, side / Math.max(w, h));
-  const rw = Math.max(2, Math.round(w * k)),
-    rh = Math.max(2, Math.round(h * k));
+  const [rw, rh, r] = guideSize(w, h, side);
   guide = sized(guide || canvas(rw, rh), rw, rh);
   const g = guide.getContext('2d', { willReadFrequently: true });
   g.globalCompositeOperation = 'source-over';
@@ -246,10 +255,8 @@ function refined(mask, src, w, h, side = MASK_SIDE, into = null) {
       (0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]) / 255;
     p[i] = ma[i * 4 + 3] / 255;
   }
-  // A window about as wide as the small mask's pixel, drawn up; what it
-  // gives a little firmer at each end, so no faint veil is left where the
-  // picture has no edge to follow (dark hair on a dark ground).
-  const r = Math.max(1, Math.round(Math.max(rw / 256, rh / 144) * 0.8));
+  // Firm up each end so no faint veil is left where the picture has no
+  // edge to follow (dark hair on a dark ground).
   refineMask(p, I, rw, rh, r, 1e-4, q);
   for (let i = 0; i < n; i++)
     ma[i * 4 + 3] = Math.round(
@@ -425,6 +432,7 @@ export function cutLayer(
     blur = CUT_BLUR,
     mask: drawMask,
     prepared,
+    composite,
     picture,
     flip = false,
     quick = false,
@@ -432,6 +440,16 @@ export function cutLayer(
   } = {},
 ) {
   if (!CUT_IDS.includes(c?.cut)) return null;
+  // A second draw over a title may want the person alone, even if the
+  // first draw blurred the background. Never reuse the wrong layer.
+  if (
+    composite &&
+    !drawMask &&
+    !plain &&
+    !c.cutBg &&
+    composite.blur === (c.cut === 'blur' ? blur : 0)
+  )
+    return composite.canvas;
   if (!segmenter && !drawMask && !prepared) {
     load();
     return null;

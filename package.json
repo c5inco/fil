@@ -40,6 +40,7 @@
     "@google/model-viewer": "4.1.0",
     "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "0.8.0",
+    "@litertjs/core": "2.6.0",
     "@rive-app/canvas": "2.45.0",
     "@supabase/supabase-js": "^2.117.2",
     "css-select": "7.0.0",

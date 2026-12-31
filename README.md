@@ -27,6 +27,12 @@ To see every kind of run without a key and without spending anything, start it o
 npm run pretend
 ```
 
+### Try WebGPU cutouts in this fork
+
+For MP4 exports, this branch can run the existing person model, edge refinement and background removal or blur on WebGPU. To try it, open Fil in Chrome and run `localStorage.setItem('fil.webgpuCuts', '1')` in the browser console before exporting. Run `localStorage.removeItem('fil.webgpuCuts')` to switch back. Neither setting changes saved edits or preview.
+
+The experiment uses one opaque, uncropped video layer per frame, on shots of at least 72 frames that qualify for parallel masks. Custom backdrops, supplied mattes and pixel effects still use the normal compositor. If WebGPU cannot start, Fil keeps its worker path. Compare edges and blur before relying on an export: GPU sampling differs from the preview.
+
 ## Add your keys
 
 Open **Settings › API keys**. Each provider has a row that says what its key turns on and where to get one. Start with Anthropic: chat, planning and Fil's agents all run on Claude.

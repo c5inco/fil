@@ -114,6 +114,21 @@ test('cutout refinement clips both sides of a narrow picture', async () => {
   );
 });
 
+test('a prepared cutout must match the look requested for this draw', async () => {
+  const { cutLayer } = await import('../../src/backend/video/cutout.js');
+  const composite = { canvas: {}, blur: 42 };
+  const layer = (clip, options) =>
+    cutLayer(clip, 320, 180, null, { composite, blur: 42, ...options });
+  const blur = { cut: 'blur' };
+  assert.equal(layer(blur), composite.canvas);
+  assert.equal(layer(blur, { blur: 21 }), null);
+  assert.equal(layer(blur, { plain: () => {} }), null);
+  assert.equal(layer({ cut: 'remove', person: true }), null);
+  composite.blur = 0;
+  assert.equal(layer({ cut: 'remove' }), composite.canvas);
+  assert.equal(layer({ cut: 'remove', cutBg: { c: '#123456' } }), null);
+});
+
 test('cutouts keep frame order and fall back without losing queued frames', async (t) => {
   const { cutQueue } = await import('../../src/backend/video/cutQueue.js');
   const send = [];
