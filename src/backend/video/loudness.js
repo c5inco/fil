@@ -71,54 +71,60 @@ export function loudnessMeter(rate = 48000) {
   const [f1, f2] = kFilters(rate);
   // Each channel's filter state, and its squares summed a 100 ms step at
   // a time (blocks are four steps, 75% overlapping).
-  const step = Math.round(rate / 10);
-  const state = [];
+  const step = Math.max(1, Math.round(rate / 10));
+  const [b0, b1, b2] = f1.b,
+    [a0, a1] = f1.a,
+    [h0, h1] = f2.a;
+  // Last two inputs (x), shelf outputs (y) and high-pass outputs (z).
+  const left = new Float64Array(6),
+    right = new Float64Array(6);
   const steps = [];
-  let inStep = 0;
-  let acc = [];
-  const filt = (st, x) => {
-    // Shelf then high pass, direct form I.
-    const y1 =
-      f1.b[0] * x +
-      f1.b[1] * st[0] +
-      f1.b[2] * st[1] -
-      f1.a[0] * st[2] -
-      f1.a[1] * st[3];
-    st[1] = st[0];
-    st[0] = x;
-    st[3] = st[2];
-    st[2] = y1;
-    const y2 =
-      f2.b[0] * y1 +
-      f2.b[1] * st[4] +
-      f2.b[2] * st[5] -
-      f2.a[0] * st[6] -
-      f2.a[1] * st[7];
-    st[5] = st[4];
-    st[4] = y1;
-    st[7] = st[6];
-    st[6] = y2;
-    return y2;
-  };
+  let inStep = 0,
+    sumL = 0,
+    sumR = 0;
+  function energy(s, data, start, end, sum) {
+    let x1 = s[0],
+      x2 = s[1],
+      y1 = s[2],
+      y2 = s[3],
+      z1 = s[4],
+      z2 = s[5];
+    for (let i = start; i < end; i++) {
+      const x = data[i];
+      const y = b0 * x + b1 * x1 + b2 * x2 - a0 * y1 - a1 * y2;
+      const z = y - 2 * y1 + y2 - h0 * z1 - h1 * z2;
+      sum += z * z;
+      x2 = x1;
+      x1 = x;
+      y2 = y1;
+      y1 = y;
+      z2 = z1;
+      z1 = z;
+    }
+    s[0] = x1;
+    s[1] = x2;
+    s[2] = y1;
+    s[3] = y2;
+    s[4] = z1;
+    s[5] = z2;
+    return sum;
+  }
   return {
     add(buf) {
-      const n = buf.length ?? buf.getChannelData(0).length;
-      const chans = Math.min(2, buf.numberOfChannels || 1);
-      const data = Array.from({ length: chans }, (_, c) =>
-        buf.getChannelData(c),
-      );
-      while (state.length < chans) state.push(new Float64Array(8));
-      while (acc.length < chans) acc.push(0);
-      for (let i = 0; i < n; i++) {
-        for (let c = 0; c < chans; c++) {
-          const y = filt(state[c], data[c][i]);
-          acc[c] += y * y;
-        }
-        if (++inStep === step) {
+      const l = buf.getChannelData(0);
+      const r = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+      const n = buf.length ?? l.length;
+      // Keep the two filters in locals for a whole step at a time.
+      for (let i = 0; i < n; ) {
+        const end = Math.min(n, i + step - inStep);
+        sumL = energy(left, l, i, end, sumL);
+        if (r) sumR = energy(right, r, i, end, sumR);
+        inStep += end - i;
+        i = end;
+        if (inStep === step) {
           // A mono sound counts as heard from both sides, as a stereo one would.
-          steps.push(chans === 1 ? 2 * acc[0] : acc[0] + acc[1]);
-          acc = acc.map(() => 0);
-          inStep = 0;
+          steps.push(r ? sumL + sumR : 2 * sumL);
+          sumL = sumR = inStep = 0;
         }
       }
     },

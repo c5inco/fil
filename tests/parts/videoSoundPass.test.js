@@ -237,6 +237,28 @@ test('loudness is measured as BS.1770 does, and the target sets the gain', () =>
   assert.equal(loudOf({ loud: -99 }), -14);
 });
 
+test('loudness keeps independent channel histories across partial steps', () => {
+  const rate = 44100;
+  const left = sine(997, 0.2, 1, rate).getChannelData(0);
+  const right = sine(3110, 0.4, 1, rate).getChannelData(0);
+  const measure = (channels, cuts) => {
+    const m = loudnessMeter(rate);
+    let from = 0;
+    for (const end of cuts) {
+      m.add({
+        numberOfChannels: channels.length,
+        getChannelData: (c) => channels[c].subarray(from, end),
+      });
+      from = end;
+    }
+    return m.lufs();
+  };
+  const cuts = [4409, 4410, 4412, 20117, rate];
+  assert.equal(measure([left, right], cuts), measure([right, left], [rate]));
+  assert.equal(measure([left], cuts), measure([left, left], [rate]));
+  assert.notEqual(measure([left], cuts), measure([left, right], cuts));
+});
+
 test('the limiter catches an opening peak even before its look-ahead fills', () => {
   for (const at of [0, 71, 238, 239, 240]) {
     const l = limiter(48000);
