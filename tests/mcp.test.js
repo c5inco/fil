@@ -104,6 +104,44 @@ test('a flow is built, priced, run and read back', async () => {
   );
 });
 
+test('arrange moves prompts together without letting stale positions overwrite them', async () => {
+  const canvas_id = /Canvas id: (\S+)/.exec(
+    (await did('create_canvas', { name: 'Layout' })).text,
+  )[1];
+  const ids = [];
+  for (const text of ['First', 'Second'])
+    ids.push(idIn((await did('add_prompt', { canvas_id, text })).text));
+  const read = async () =>
+    (
+      await t.fil.db.query(
+        'select id, version, content from canvas_items where id = any($1::uuid[]) order by id',
+        [ids],
+      )
+    ).rows;
+  const before = await read();
+  await did('arrange', {
+    canvas_id,
+    groups: [{ title: 'Pair', layout: 'grid', node_ids: ids }],
+  });
+  const after = await read();
+  for (const [i, row] of after.entries()) {
+    assert.equal(row.version, before[i].version + 1);
+    assert.equal(row.content.text, before[i].content.text);
+  }
+  const items = [before[0], after[1]];
+  const denied = await t.ask('/rest/v1/rpc/place_canvas_items', {
+    board: canvas_id,
+    items,
+  });
+  assert.equal(denied.status, 403);
+  const { rows } = await t.fil.db.query(
+    'select place_canvas_items($1, $2) as id',
+    [canvas_id, JSON.stringify(items)],
+  );
+  assert.deepEqual(rows, [{ id: after[1].id }]);
+  assert.deepEqual((await read())[0], after[0]);
+});
+
 test('a model without its key says which key it needs', async () => {
   const canvas_id = /Canvas id: (\S+)/.exec(
     (await did('create_canvas', { name: 'No key' })).text,

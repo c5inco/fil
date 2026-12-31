@@ -2126,47 +2126,47 @@ async function toPage(ctx, canvas, g, x, page) {
 
 /** Items moved or resized together (arrange, toPage): `moves` maps each
     id to the fields it takes (x, y, w, h, a section's icon, a page's host,
-    the canvas's page it's on). Read fresh at once and written a few at a
-    time, each on its newest version; one changed meanwhile is patched
-    again on its own, one gone is left. */
+    the canvas's page it's on). Read and write a batch at a time. Retry
+    only items that changed meanwhile, leaving deleted ones alone. */
 async function placeItems(ctx, canvas, moves) {
   const ids = [...moves.keys()];
-  const rows = new Map();
-  for (let i = 0; i < ids.length; i += 500)
-    for (const r of take(
+  for (let i = 0; i < ids.length; i += 500) {
+    const rows = take(
       await ctx.admin
         .from('canvas_items')
-        .select('id,content,version,deleted')
+        .select('id,content,version')
         .eq('canvas_id', canvas.id)
-        .in('id', ids.slice(i, i + 500)),
-    ) || [])
-      rows.set(r.id, r);
-  const write = async (id) => {
-    const row = rows.get(id);
-    if (!row || row.deleted) return;
-    const content = { ...row.content, ...moves.get(id) };
-    const done = take(
-      await ctx.admin
-        .from('canvas_items')
-        .update({
-          content,
-          version: row.version + 1,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', id)
-        .eq('version', row.version)
         .eq('deleted', false)
-        .select('id'),
+        .in('id', ids.slice(i, i + 500)),
     );
-    if (done.length)
-      ctx.wrote?.({ canvas: canvas.id, id, before: row.content, content });
-    else
-      await patchItem(ctx, canvas, id, moves.get(id)).catch((e) => {
-        if (!(e instanceof ToolError)) throw e;
-      });
-  };
-  for (let i = 0; i < ids.length; i += 8)
-    await Promise.all(ids.slice(i, i + 8).map(write));
+    if (!rows.length) continue;
+    const items = rows.map(({ id, version, content }) => ({
+      id,
+      version,
+      content: { ...content, ...moves.get(id) },
+    }));
+    const done = new Set(
+      take(
+        await ctx.admin.rpc('place_canvas_items', {
+          board: canvas.id,
+          items,
+        }),
+      ),
+    );
+    for (const [j, { id, content }] of items.entries()) {
+      if (done.has(id))
+        ctx.wrote?.({
+          canvas: canvas.id,
+          id,
+          before: rows[j].content,
+          content,
+        });
+      else
+        await patchItem(ctx, canvas, id, moves.get(id)).catch((e) => {
+          if (!(e instanceof ToolError)) throw e;
+        });
+    }
+  }
 }
 
 /* ---------- the canvas log ---------- */
