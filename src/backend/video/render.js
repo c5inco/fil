@@ -1,6 +1,7 @@
 import { loadCursor } from './cursorTrack.js';
 import {
   endOf,
+  isFreeze,
   isSceneId,
   lengthOf,
   mediaOf,
@@ -22,6 +23,7 @@ import {
 import { gifWriter } from './gif.js';
 import { linkFonts } from '../fontLoader.js';
 import { cutsReady } from './cutout.js';
+import { cutQueue } from './cutQueue.js';
 import { matteClip } from './matteCloud.js';
 import { cutFor } from './behind.js';
 import {
@@ -586,6 +588,7 @@ async function render(
   const pictures = new Map();
 
   // From here what's opened is closed whatever happens (the file too).
+  let queue;
   try {
     await output?.start();
     // A picture that can't be read (a HEIC, a broken file: blank in the
@@ -603,27 +606,43 @@ async function render(
           c.cutBg.asset,
           await pictureOf(store, c.cutBg.asset).catch(() => null),
         );
-    // Sound mixed up to here (seconds).
-    let mixed = 0;
-    for (let i = 0; i < frames; i++) {
+    // Preparing a model per worker costs more than it saves on short cuts.
+    // Only queue unmodified source frames. The compositor checks the final
+    // draw size too, since a keyframe can change it during the shot.
+    const lanes = Math.min(4, Math.floor(navigator.hardwareConcurrency / 2));
+    const cuts = new Set(
+      media
+        .filter(
+          (c) =>
+            c.kind === 'video' &&
+            c.cut &&
+            !c.crop &&
+            !c.lift &&
+            !c.html &&
+            !isFreeze(c) &&
+            !isScreen(c) &&
+            !matteClip(c) &&
+            !trackOf(edit, c.track)?.hide &&
+            c.dur * fps >= 96,
+        )
+        .map((c) => c.id),
+    );
+    const read = async (i) => {
       if (stopped()) throw abort();
       const t = i / fps;
-      // The next minute's sound, ahead of its frames.
-      if (audio && t >= mixed - 1e-6 && mixed < end) {
-        const to = Math.min(end, mixed + MIX_S);
-        await audio.add(await soundFor(mixed, to));
-        mixed = to;
-      }
       // Each video shown here, at its frame (and a cut-out one's finer
       // edges, their mask at the same frame).
       const shown = new Map(),
         mattes = new Map();
+      let target;
       for (const s of shotsAt(edit, t)) {
         const c = s.clip;
         // (A placeholder still to be recorded shows nothing.)
         if (c.kind !== 'video' || !c.asset) continue;
         const local = Math.max(0, Math.min(c.dur, t - c.at));
-        shown.set(c.id, await reader(c).at(sourceTime(c, c.at + local)));
+        const frame = await reader(c).at(sourceTime(c, c.at + local));
+        shown.set(c.id, frame);
+        if (!target && cuts.has(c.id)) target = frame;
         const mc = matteClip(cutFor(edit, c));
         if (mc)
           mattes.set(
@@ -641,6 +660,30 @@ async function render(
           r.close();
           readers.delete(id);
         }
+      return { shown, mattes, target };
+    };
+    if (
+      format === 'mp4' &&
+      lanes >= 2 &&
+      cuts.size &&
+      typeof OffscreenCanvas !== 'undefined' &&
+      typeof createImageBitmap === 'function'
+    )
+      queue = cutQueue(lanes, read, frames);
+    // Sound mixed up to here (seconds).
+    let mixed = 0;
+    for (let i = 0; i < frames; i++) {
+      if (stopped()) throw abort();
+      const t = i / fps;
+      // The next minute's sound, ahead of its frames.
+      if (audio && t >= mixed - 1e-6 && mixed < end) {
+        const to = Math.min(end, mixed + MIX_S);
+        await audio.add(await soundFor(mixed, to));
+        mixed = to;
+      }
+      const { shown, mattes } = queue
+        ? await queue.take((mask) => orStop(mask, stopped))
+        : await read(i);
       drawFrame(ctx, edit, t, {
         W,
         H,
@@ -684,6 +727,7 @@ async function render(
     await file?.abort();
     throw e;
   } finally {
+    queue?.close();
     for (const r of readers.values()) r.close();
     for (const p of pictures.values()) p?.img?.close?.();
     sceneBack?.();

@@ -21,6 +21,40 @@ const { MediaStore, sceneKey } =
   await import('../../src/backend/video/media.js');
 const { SCENE_DRAWN } = await import('../../src/backend/video/scene.js');
 
+test('cutouts keep frame order and fall back without losing queued frames', async (t) => {
+  const { cutQueue } = await import('../../src/backend/video/cutQueue.js');
+  const send = [];
+  const closed = [];
+  const post = (id) => send[id]({ data: { id, close: () => closed.push(id) } });
+  globalThis.createImageBitmap = async (id) => ({ id });
+  globalThis.Worker = class {
+    postMessage({ id }) {
+      send[id] = this.onmessage;
+      if (id === 1) {
+        post(1);
+        post(0);
+      }
+      if (id === 3) this.onerror();
+    }
+    terminate() {}
+  };
+  t.after(() => {
+    delete globalThis.Worker;
+    delete globalThis.createImageBitmap;
+  });
+  const queue = cutQueue(2, async (img) => ({ target: { img } }), 5);
+  try {
+    for (let i = 0; i < 5; i++) {
+      const { target } = await queue.take((mask) => mask);
+      assert.equal(target.img, i);
+      assert.equal(target.prepared?.id, i < 2 ? i : undefined);
+    }
+  } finally {
+    queue.close();
+  }
+  assert.deepEqual(closed, [0, 1]);
+});
+
 const browser = ({ video = 'avc', audio = 'aac' } = {}) => ({
   getFirstEncodableVideoCodec: async () => video,
   getFirstEncodableAudioCodec: async () => audio,

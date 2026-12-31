@@ -67,12 +67,15 @@ let segmenter = null,
 const told = new Set();
 /** The segmenter, loaded once (null in a test, or when it can't load). */
 function load() {
-  if (ready || failed || typeof document === 'undefined') return ready;
+  if (ready || failed || typeof self === 'undefined') return ready;
   ready = (async () => {
     const { FilesetResolver, ImageSegmenter } = await import(
       /* @vite-ignore */ `${VISION}/vision_bundle.mjs`
     );
-    const files = await FilesetResolver.forVisionTasks(`${VISION}/wasm`);
+    const files = await FilesetResolver.forVisionTasks(
+      `${VISION}/wasm`,
+      typeof document === 'undefined',
+    );
     const make = (delegate) =>
       ImageSegmenter.createFromOptions(files, {
         baseOptions: {
@@ -146,14 +149,16 @@ function boxMean(src, w, h, r, out, tmp) {
       if (x - r >= 0) s -= src[o + x - r];
     }
   }
-  for (let x = 0; x < w; x++) {
-    let s = 0;
-    for (let y = 0; y <= Math.min(r, h - 1); y++) s += tmp[y * w + x];
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = s / (Math.min(h - 1, y + r) - Math.max(0, y - r) + 1);
-      if (y + r + 1 < h) s += tmp[(y + r + 1) * w + x];
-      if (y - r >= 0) s -= tmp[(y - r) * w + x];
-    }
+  // Slide the vertical window a row at a time so each read is contiguous.
+  const sums = new Float64Array(w);
+  for (let y = 0; y <= Math.min(r, h - 1); y++)
+    for (let x = 0; x < w; x++) sums[x] += tmp[y * w + x];
+  for (let y = 0; y < h; y++) {
+    const len = Math.min(h, y + r + 1) - Math.max(0, y - r);
+    for (let x = 0; x < w; x++) out[y * w + x] = sums[x] / len;
+    if (y + r + 1 < h)
+      for (let x = 0; x < w; x++) sums[x] += tmp[(y + r + 1) * w + x];
+    if (y >= r) for (let x = 0; x < w; x++) sums[x] -= tmp[(y - r) * w + x];
   }
   return out;
 }
@@ -249,7 +254,7 @@ function refined(mask, src, w, h, side = MASK_SIDE, into = null) {
     `key` names this frame, to make each mask once; `side`: how big its edges
     are drawn; `into`: { small, mask }, canvases to draw it on, kept by what
     asks for one many times a second. */
-function maskOf(src, w, h, key, side = MASK_SIDE, into = null) {
+export function maskOf(src, w, h, key, side = MASK_SIDE, into = null) {
   if (key && masks.has(key)) return masks.get(key);
   if (!segmenter) {
     load();
@@ -408,6 +413,7 @@ export function cutLayer(
     key,
     blur = CUT_BLUR,
     mask: drawMask,
+    prepared,
     picture,
     flip = false,
     quick = false,
@@ -415,7 +421,7 @@ export function cutLayer(
   } = {},
 ) {
   if (!CUT_IDS.includes(c?.cut)) return null;
-  if (!segmenter && !drawMask) {
+  if (!segmenter && !drawMask && !prepared) {
     load();
     return null;
   }
@@ -438,6 +444,8 @@ export function cutLayer(
     m.clearRect(0, 0, w, h);
     drawMask(m, w, h);
     mask = given;
+  } else if (prepared) {
+    mask = prepared;
   } else {
     let from = whole;
     if (plain) {
