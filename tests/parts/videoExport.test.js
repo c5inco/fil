@@ -99,6 +99,21 @@ test('checking simultaneous sounds still identifies the omitted clip', async (t)
   assert.equal(missing.unlike.find((w) => w.clip === 'a')?.verdict, 'missing');
 });
 
+test('cutout refinement clips both sides of a narrow picture', async () => {
+  const { refineMask } = await import('../../src/backend/video/cutout.js');
+  // With a flat guide the filter takes two box means. A radius of one
+  // first gives [1/2, 1/3, 0, 0, 0]; a wider window sees the whole row.
+  const p = Float32Array.of(1, 0, 0, 0, 0);
+  const guide = new Float32Array(5);
+  const row = refineMask(p, guide, 5, 1, 1);
+  for (const [i, value] of [5 / 12, 5 / 18, 1 / 9, 0, 0].entries())
+    assert.ok(Math.abs(row[i] - value) < 1e-6);
+  assert.deepEqual(
+    refineMask(p, guide, 5, 1, 6),
+    new Float32Array(5).fill(0.2),
+  );
+});
+
 test('cutouts keep frame order and fall back without losing queued frames', async (t) => {
   const { cutQueue } = await import('../../src/backend/video/cutQueue.js');
   const send = [];

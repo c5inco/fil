@@ -623,7 +623,7 @@ async function render(
             !isScreen(c) &&
             !matteClip(c) &&
             !trackOf(edit, c.track)?.hide &&
-            c.dur * fps >= 96,
+            c.dur * fps >= 72,
         )
         .map((c) => c.id),
     );

@@ -143,9 +143,20 @@ function boxMean(src, w, h, r, out, tmp) {
     const o = y * w;
     let s = 0;
     for (let x = 0; x <= Math.min(r, w - 1); x++) s += src[o + x];
-    for (let x = 0; x < w; x++) {
+    // Only the edges need a clipped window. Keep the same order of
+    // additions and subtractions in the full-width interior.
+    let x = 0;
+    for (; x < r && x + r + 1 < w; x++) {
+      tmp[o + x] = s / (x + r + 1);
+      s += src[o + x + r + 1];
+    }
+    for (; x + r + 1 < w; x++) {
+      tmp[o + x] = s / (2 * r + 1);
+      s += src[o + x + r + 1];
+      s -= src[o + x - r];
+    }
+    for (; x < w; x++) {
       tmp[o + x] = s / (Math.min(w - 1, x + r) - Math.max(0, x - r) + 1);
-      if (x + r + 1 < w) s += src[o + x + r + 1];
       if (x - r >= 0) s -= src[o + x - r];
     }
   }
