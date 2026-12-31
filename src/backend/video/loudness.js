@@ -163,9 +163,9 @@ export function limiter(
   // Where the gain was let back up to, and the last `look` gains (their
   // sum, a running mean that smooths each dip in).
   let held = 1;
-  const ring = new Float64Array(look).fill(1);
+  const ring = new Float64Array(look);
   let at = 0,
-    sum = look;
+    sum;
   return {
     look,
     run(planes, n, gain = 1) {
@@ -190,6 +190,12 @@ export function limiter(
           while (q[h] < s) h++;
           ahead[s] = need[q[h]];
         }
+      }
+      // There is no lead-in before the first sample. Start the smoothing
+      // history at the gain the opening window already needs.
+      if (n && sum === undefined) {
+        ring.fill(ahead[0]);
+        sum = look * ahead[0];
       }
       for (let i = 0; i < n; i++) {
         // Down at once, back up slowly; then smoothed over `look`, which

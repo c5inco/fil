@@ -237,6 +237,18 @@ test('loudness is measured as BS.1770 does, and the target sets the gain', () =>
   assert.equal(loudOf({ loud: -99 }), -14);
 });
 
+test('the limiter catches an opening peak even before its look-ahead fills', () => {
+  for (const at of [0, 71, 238, 239, 240]) {
+    const l = limiter(48000);
+    const left = new Float32Array(512 + l.look).fill(0.1);
+    const right = new Float32Array(left.length);
+    right[at] = -0.95;
+    l.run([left, right], 512, 2);
+    near(right[at], -CEILING, 1e-6);
+    near(left[at], (0.1 / 0.95) * CEILING, 1e-6);
+  }
+});
+
 test('the limiter holds peaks under the ceiling, the same in stretches as in one', () => {
   const rate = 48000;
   const n = rate;
