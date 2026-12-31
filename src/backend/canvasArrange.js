@@ -110,7 +110,11 @@ function flow(ids, size, edges) {
   // Nodes wired together, by union-find.
   const root = new Map(ids.map((id) => [id, id]));
   const find = (id) => {
-    while (root.get(id) !== id) id = root.get(id);
+    // Skip a generation on each visit so long chains stay cheap to follow.
+    while (root.get(id) !== id) {
+      root.set(id, root.get(root.get(id)));
+      id = root.get(id);
+    }
     return id;
   };
   for (const e of links) root.set(find(e.from), find(e.to));
