@@ -98,9 +98,10 @@ const springs = new Map();
     from push to still, fitted to that time. */
 export function springFn(s) {
   if (typeof s !== 'string' || !s.startsWith('spring')) return null;
-  if (!springs.has(s)) {
+  let fn = springs.get(s);
+  if (fn === undefined) {
     const n = parseSpring(s);
-    let fn = null;
+    fn = null;
     if (n) {
       const { at } = springAt(n);
       const len = springLength(n);
@@ -118,12 +119,12 @@ export function springFn(s) {
     if (springs.size > 200) springs.clear();
     springs.set(s, fn);
   }
-  return springs.get(s);
+  return fn;
 }
 
 /** Ease `e` (a name, a curve or a spring) as a function of time (0–1). */
 export const easeFn = (e) =>
-  NAMED[e] || (e && (curveFn(e) || springFn(e))) || smooth;
+  (e && (NAMED[e] || curveFn(e) || springFn(e))) || smooth;
 
 /** Ease `e` written the one way it's kept, else null: a name, 'spring'
     or a spring's name (gentle, quick, bouncy, slow) for that spring, a

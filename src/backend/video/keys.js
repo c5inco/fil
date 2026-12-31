@@ -220,18 +220,22 @@ export function valueAt(c, prop, lt) {
     );
     return prop === 'x' ? x : y;
   }
+  let lo = 0,
+    hi = list.length - 1;
   if (lt <= list[0][0]) return list[0][1];
-  const last = list.at(-1);
-  if (lt >= last[0]) return last[1];
-  for (let i = 0; i < list.length - 1; i++) {
-    const [t0, v0, e] = list[i],
-      [t1, v1] = list[i + 1];
-    if (lt >= t0 && lt < t1) {
-      const p = t1 > t0 ? (lt - t0) / (t1 - t0) : 1;
-      return e === 'hold' ? v0 : mix(v0, v1, easeFn(e)(p));
-    }
+  if (!(lt < list[hi][0])) return list[hi][1];
+  // Find the last key at or before lt. Read the keys themselves: the
+  // editor can change times, values and eases in place between frames.
+  while (hi > lo + 1) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid][0] <= lt) lo = mid;
+    else hi = mid;
   }
-  return last[1];
+  const a = list[lo],
+    b = list[hi];
+  if (a[2] === 'hold') return a[1];
+  const p = (lt - a[0]) / (b[0] - a[0]);
+  return mix(a[1], b[1], easeFn(a[2])(p));
 }
 
 /** Clip `c` as it's drawn `lt` seconds into it: its keyed looks
