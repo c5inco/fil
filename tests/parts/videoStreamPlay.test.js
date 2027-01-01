@@ -140,6 +140,49 @@ test('GPU playback shares synchronized copies but keeps retimed layers independe
   player.destroy();
 });
 
+test('only playback uses a prepared inset; pause and failed playback restore the original', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (key) => (key === 'fil.webgpuProxies' ? '1' : null) },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+  });
+  const store = streamingStore();
+  store.insetBlob = async () => new Blob(['preview']);
+  const player = new Player({ store });
+  const timeline = edit();
+  const clip = timeline.clips[0];
+  Object.assign(clip, { ov: true, scale: 0.29 });
+  player.setEdit(timeline);
+  player.preview = { gpu: { close() {} } };
+  const full = player.videos.get(clip.id);
+  Object.assign(full, {
+    videoWidth: 7680,
+    videoHeight: 4320,
+    duration: 6,
+    readyState: 2,
+  });
+  player.seek(1);
+  await tick();
+  assert.equal(full.src, STREAM);
+  await player.play();
+  player.follow(1);
+  const preview = player.videos.get(clip.id);
+  assert.match(preview.src, /^blob:/);
+  player.pause();
+  assert.equal(player.videos.get(clip.id), full);
+  await player.play();
+  player.follow(1);
+  player.videos.get(clip.id).fail();
+  player.follow(1.1);
+  assert.equal(player.videos.get(clip.id), full);
+  assert.deepEqual(store.named, []);
+  player.destroy();
+});
+
 test('a video cut off as it plays its file as it comes starts again, not “can’t play”', async () => {
   const store = streamingStore();
   const player = new Player({ store });

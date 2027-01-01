@@ -786,6 +786,64 @@ export class MediaStore {
       if (f) f.rank = i;
     });
   }
+  /** A silent playback copy for a small inset. Never replace the file
+      that supplies the export, sound, filmstrip or paused frame. */
+  async insetBlob(id, stopped) {
+    const blob = await this.blob(id);
+    if (stopped()) return null;
+    const file = want(`inset-2560-v1-${id}`, null, {
+      make: async () => {
+        const mb = await mediabunny();
+        const input = new mb.Input({
+          formats: mb.ALL_FORMATS,
+          source: new mb.BlobSource(blob),
+        });
+        try {
+          const track = await input.getPrimaryVideoTrack();
+          if (
+            !track ||
+            (await trackSeeThrough(track)) ||
+            (await track.hasHighDynamicRange()) ||
+            (await track.getFirstTimestamp()) !== 0 ||
+            !((await track.computeDuration()) <= 90)
+          )
+            throw new Error('Keep original video');
+          const width = await track.getDisplayWidth(),
+            height = await track.getDisplayHeight();
+          const k = 1280 / Math.max(width, height);
+          const target = new mb.BufferTarget();
+          const conversion = await mb.Conversion.init({
+            input,
+            tracks: 'primary',
+            output: new mb.Output({ format: new mb.Mp4OutputFormat(), target }),
+            video: {
+              width: 2 * Math.round(width * k),
+              height: 2 * Math.round(height * k),
+              fit: 'contain',
+              codec: 'avc',
+              bitrate: 18000000,
+            },
+            audio: { discard: true },
+          });
+          if (stopped() || !conversion.isValid)
+            throw new Error('Keep original video');
+          conversion.onProgress = () => {
+            if (stopped()) conversion.cancel().catch(() => {});
+          };
+          await conversion.execute();
+          return new Blob([target.buffer], { type: 'video/mp4' });
+        } finally {
+          input.dispose();
+        }
+      },
+    });
+    try {
+      await file.promise;
+      return file.blob;
+    } finally {
+      release(file);
+    }
+  }
   /** A link to file `id`'s bytes (blob:), once they're here. */
   async href(id, now) {
     await this.blob(id, now);

@@ -70,6 +70,28 @@ test('the GPU stack samples retimed video in lane order and leaves the title on 
   );
   assert.equal(stack(['i', 't', 'b']), null);
   assert.equal(stack(lanes, { ...background, tm: 'brightness' }), null);
+  const mixed = {
+    ratio: '16:9',
+    tracks: [
+      { id: 'i', kind: 'video' },
+      { id: 'photo', kind: 'image' },
+      { id: 'b', kind: 'video' },
+    ],
+    clips: [
+      background,
+      { ...clip, kind: 'image', id: 'card', track: 'photo' },
+      inset,
+    ],
+  };
+  // An image the GPU cannot import must not get moved above the subject.
+  assert.equal(
+    videoStack(mixed, 2, () => ({
+      img: { width: 64, height: 36 },
+      w: 64,
+      h: 36,
+    })),
+    null,
+  );
   const blurred = stack(lanes, {
     ...background,
     cut: null,
@@ -86,8 +108,40 @@ test('the GPU stack samples retimed video in lane order and leaves the title on 
     ],
   });
   assert.equal(blurred.layers[0].sigma, 5);
+  const cropped = stack(lanes, {
+    ...background,
+    cut: 'remove',
+    crop: [0.125, 0.1, 0.75, 0.9],
+    mask: 'round',
+    cutBg: { c: '#143255', c2: '#bf3973' },
+    fx: [
+      { t: 'retro', v: 42 },
+      { t: 'vignette', v: -30, s: 61, f: 20 },
+    ],
+  }).layers[0];
+  assert.deepEqual(cropped.origin, [80, 36]);
+  assert.deepEqual([cropped.width, cropped.height], [400, 288]);
+  assert.equal(cropped.crop, null, 'do not crop the segmented result again');
+  assert.equal(cropped.mask, 'round');
+  assert.equal(cropped.backdrop.c2, '#bf3973');
+  assert.deepEqual(
+    cropped.fx.map((e) => e[1]),
+    [42, -30],
+  );
   assert.equal(
-    stack(lanes, { ...background, cut: null, fx: [{ t: 'grain', v: 12 }] }),
+    stack(lanes, { ...background, cut: 'remove', cutBg: { asset: 'image' } }),
+    null,
+  );
+  const film = stack(lanes, {
+    ...background,
+    cut: null,
+    speed: 0.5,
+    in: 3,
+    fx: [{ t: 'grain', v: 12, s: 4 }],
+  });
+  assert.deepEqual(film.layers[0].fx[0].slice(1), [12, 4, 120]);
+  assert.equal(
+    stack(lanes, { ...background, cut: null, fx: [{ t: 'sharpen', v: 12 }] }),
     null,
   );
 });

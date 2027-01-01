@@ -161,6 +161,7 @@ export class Player {
     this.rate = 1;
     this.back = null;
     this.videos = new Map(); // clip id → <video>, for the clips at the playhead or about to be
+    this.proxies = new Map();
     this.spare = []; // <video>s put aside, still holding their files, the newest last
     this.starts = new Map(); // a file's (or a kind's) videos → how long one took to get going, seconds
     this.held = null; // <video> → its frame held while a frame's drawn playing (a VideoFrame, or null)
@@ -203,6 +204,18 @@ export class Player {
     this.edit = edit;
     this.sharedVideo = null;
     this.generation++;
+    // An inset can be enlarged, removed, or reused as a full-size shot.
+    // Drop its playback copy before sharing decoders for the new edit.
+    if (this.proxies.size) {
+      const keep = new Set(edit.clips.filter(inset).map((c) => c.asset));
+      for (const c of edit.clips)
+        if (c.kind === 'video' && !inset(c)) keep.delete(c.asset);
+      for (const [id, proxy] of this.proxies) {
+        if (keep.has(id)) continue;
+        if (proxy.href) URL.revokeObjectURL(proxy.href);
+        this.proxies.delete(id);
+      }
+    }
     const mode = timelineMode(edit);
     if (mode !== this.preview?.mode) {
       this.releasePreview();
@@ -324,6 +337,9 @@ export class Player {
       this.starting = null;
       if (this.gone) return;
     }
+    // Choose once per play. A copy finishing halfway through a shot must
+    // never replace a running decoder or change the sound clock.
+    for (const proxy of this.proxies.values()) proxy.active = !!proxy.href;
     this.playing = true;
     this.t0 = this.t;
     this.ac0 = ac.currentTime + PRE;
@@ -481,11 +497,69 @@ export class Player {
   }
 
   /* Videos. */
+  // Small independent overlays can saturate the decoder even though they
+  // occupy very little of the stage. Only prepare them on explicit opt-in.
+  prepareInset(c, v) {
+    if (
+      !this.preview ||
+      this.playing ||
+      this.store.held ||
+      this.gone ||
+      v.gone ||
+      v.proxy ||
+      !inset(c) ||
+      this.proxies.has(c.asset) ||
+      Math.max(v.videoWidth, v.videoHeight) < 6000 ||
+      !(v.duration > 0 && v.duration <= 90) ||
+      this.edit.clips.some(
+        (other) =>
+          other.asset === c.asset && other.kind === 'video' && !inset(other),
+      )
+    )
+      return;
+    try {
+      if (localStorage.getItem('fil.webgpuProxies') !== '1') return;
+    } catch {
+      return;
+    }
+    const proxy = {};
+    this.proxies.set(c.asset, proxy);
+    const stale = () => this.proxies.get(c.asset) !== proxy;
+    const stopped = () => stale() || this.playing || this.store.held;
+    this.store
+      .insetBlob(c.asset, stopped)
+      .catch(() => null)
+      .then((blob) => {
+        if (stale()) return;
+        if (!blob) {
+          if (stopped()) this.proxies.delete(c.asset); // Retry when paused.
+          return;
+        }
+        proxy.href = URL.createObjectURL(blob);
+        // Prime the first frame without displacing a paused original.
+        // Otherwise Play has to wait for all the new decoders to open.
+        if (
+          !stopped() &&
+          this.videos.get(c.id) === v &&
+          this.spare.length < SPARE
+        ) {
+          const copy = this.newVideo(c, proxy);
+          copy.goal = v.goal ?? v.currentTime;
+          this.spare.push(copy);
+        }
+      });
+  }
+  proxyFor(c) {
+    if (!this.playing || !this.preview?.gpu || !inset(c)) return;
+    const proxy = this.proxies.get(c.asset);
+    if (proxy?.active) return proxy;
+  }
   // Clip `c`'s video, to show `time` in its file: the one it has, else one
   // put aside, else a new one.
   videoOf(c, time = c.in || 0) {
     let v = this.videos.get(c.id);
-    if (v && v.dataset.asset === mediaOf(c)) return v;
+    if (v && v.dataset.asset === mediaOf(c) && v.proxy === this.proxyFor(c))
+      return v;
     if (v) letGo(v);
     v = this.spareFor(c, time) || this.newVideo(c);
     this.videos.set(c.id, v);
@@ -499,7 +573,12 @@ export class Player {
       gap = Infinity;
     this.spare.forEach((s, k) => {
       const d = Math.abs(s.currentTime - time);
-      if (s.dataset.asset === mediaOf(c) && d < gap) ((i = k), (gap = d));
+      if (
+        s.dataset.asset === mediaOf(c) &&
+        s.proxy === this.proxyFor(c) &&
+        d < gap
+      )
+        ((i = k), (gap = d));
     });
     if (i < 0) return null;
     const [v] = this.spare.splice(i, 1);
@@ -511,7 +590,7 @@ export class Player {
     );
     return v;
   }
-  newVideo(c) {
+  newVideo(c, proxy = this.proxyFor(c)) {
     const v = document.createElement('video');
     v.muted = true;
     // (Its sound's never heard here: sped up or slowed to keep in step, it's
@@ -523,6 +602,7 @@ export class Player {
     v.crossOrigin = 'anonymous';
     v.dataset.asset = mediaOf(c);
     v.dataset.clip = c.id;
+    v.proxy = proxy;
     const redraw = () => !this.playing && this.draw();
     // (`at`: when in its file the frame it shows is.)
     v.addEventListener('seeked', () => {
@@ -541,6 +621,12 @@ export class Player {
     // browser can't decode (media.js cantPlay).
     v.addEventListener('error', () => {
       if (v.gone) return;
+      if (v.proxy) {
+        URL.revokeObjectURL(v.proxy.href);
+        v.proxy.href = null;
+        v.proxy.active = false;
+        return;
+      }
       const src = v.currentSrc,
         code = v.error?.code;
       if (isStream(src)) {
@@ -554,7 +640,12 @@ export class Player {
     // Paused, it goes to its frame (sync) once it can.
     v.addEventListener('loadedmetadata', () => {
       if (!this.playing && v.goal != null) v.currentTime = v.goal;
+      this.prepareInset(c, v);
     });
+    if (v.proxy) {
+      v.src = v.proxy.href;
+      return v;
+    }
     // On screen (or about to be): its file comes before the rest (a
     // scene's, drawn here, even before the edit's scenes are noted), played
     // as it comes where it can be (media.js playHref).
@@ -606,7 +697,12 @@ export class Player {
     this.drawn = drawn;
     for (const [id, v] of this.videos) {
       const w = want.get(id);
-      if (w && mediaOf(w.c) === v.dataset.asset) continue;
+      if (
+        w &&
+        mediaOf(w.c) === v.dataset.asset &&
+        v.proxy === this.proxyFor(w.c)
+      )
+        continue;
       this.videos.delete(id);
       this.spare.push(v);
     }
@@ -680,6 +776,7 @@ export class Player {
     for (const { c, time } of want.values()) {
       const v = this.videos.get(c.id);
       v.pause();
+      if (v.readyState >= 1) this.prepareInset(c, v);
       v.goal = time;
       if (v.readyState < 1 || (scrub && v.seeking)) continue;
       if (Math.abs(v.currentTime - time) > FRAME) v.currentTime = time;
@@ -1169,9 +1266,13 @@ export class Player {
         skip: this.skip,
         marks: !this.bare,
       };
-      if (preview?.gpu && this.held && !this.skip?.size) {
-        const stack = videoStack(this.edit, t, this.media, this.screen);
-        if (stack?.layers.every(({ img }) => img instanceof VideoFrame)) {
+      if (preview?.gpu && this.screen && this.held && !this.skip?.size) {
+        const stack = videoStack(this.edit, t, this.media);
+        if (
+          stack?.layers.every(
+            ({ img, still }) => still || img instanceof VideoFrame,
+          )
+        ) {
           stack.generation = this.generation;
           const held = this.held;
           this.held = null;
@@ -1264,6 +1365,9 @@ export class Player {
     this.silence();
     this.out?.disconnect();
     for (const v of [...this.videos.values(), ...this.spare]) letGo(v);
+    for (const proxy of this.proxies.values())
+      if (proxy.href) URL.revokeObjectURL(proxy.href);
+    this.proxies.clear();
     this.videos.clear();
     this.spare = [];
   }
@@ -1271,6 +1375,18 @@ export class Player {
 
 // How long what's played takes to reach the ears (seconds; now).
 const latency = (ac) => (ac.baseLatency || 0) + (ac.outputLatency || 0);
+const inset = (c) =>
+  c.kind === 'video' &&
+  c.ov &&
+  c.scale <= 1 / 3 &&
+  !c.keys?.scale &&
+  !c.crop &&
+  !c.keys?.cropl &&
+  !c.cut &&
+  !c.grp &&
+  !c.html &&
+  !isScreen(c) &&
+  mediaOf(c) === c.asset;
 // A canvas to draw a video's pixel on, to bring it to its frame now (a
 // frame made of it is the one it was last drawn at): large enough to be the
 // graphics card's (a smaller one is the processor's, and each frame of a

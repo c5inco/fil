@@ -6,6 +6,10 @@ struct Layer {
   pixel: vec4f, // reference units per pixel, source dimensions
   rect: vec4f,  // transition window, in fractions of the output frame
   iris: vec4f,  // circle radius as a fraction of half the diagonal, output size
+  view: vec4f,  // visible portion of the layer for the vignette
+  top: vec4f,   // optional cutout backdrop, RGB in bytes and alpha in 0–1
+  bottom: vec4f,
+  detail: vec4f, // background blur in matte pixels, unscaled layer size
   effects: array<vec4f, 16>,
 }
 @group(0) @binding(0) var<uniform> layer: Layer;
@@ -34,9 +38,15 @@ fn curve(c: vec3f, k: f32) -> vec3f {
   return mix(c, b*b*(3.0-2.0*b), k);
 }
 
+fn noise(p: vec2f) -> f32 {
+  var a = fract(p.xyx * 0.1031);
+  a += dot(a, a.yzx + 33.33);
+  return fract((a.x + a.y) * a.z);
+}
+
 // Fil's fxRender colour passes, in list order. Keep each pass's clamp
 // even though the intermediate colours no longer need their own textures.
-fn grade(input: vec3f) -> vec3f {
+fn grade(input: vec3f, q: vec2f) -> vec3f {
   var c = input;
   for (var i = 0; i < i32(layer.look.y); i++) {
     let e = layer.effects[i];
@@ -82,6 +92,38 @@ fn grade(input: vec3f) -> vec3f {
       }
       case 16: { c = mix(c,sat(c,l,0.78)*0.78+0.13,v); } // faded
       case 17: { c = mix(c,curve(c*vec3f(1.1,1,0.84),0.35)*0.96+vec3f(0.04,0.02,0),v); } // golden
+      case 18: { // teal and orange
+        let x = c*mix(vec3f(0.82,1.02,1.14),vec3f(1.14,1,0.84),smoothstep(0.25,0.75,l));
+        c = mix(c,curve(sat(x,dot(x,vec3f(0.2126,0.7152,0.0722)),1.12),0.3),v);
+      }
+      case 19: { // noir
+        let x = curve(curve(vec3f(l),1.0),0.6);
+        c = mix(c,x*(1.0-smoothstep(0.45,1.1,length(q-0.5)*1.4)*0.55),v);
+      }
+      case 20: { c = mix(c,curve(vec3f(l*0.86+0.09),0.3),v); } // silver
+      case 21: { // retro
+        let x = vec3f(pow(max(c.r,0.0),0.85),c.g*0.96+0.02,c.b*0.82+0.1);
+        c = mix(c,sat(x,dot(x,vec3f(0.2126,0.7152,0.0722)),0.85),v);
+      }
+      case 22: { // vignette
+        let d = length((2.0*q-layer.view.xy-layer.view.zw)/(layer.view.zw-layer.view.xy));
+        let r = 1.25-e.z*0.01;
+        let k = smoothstep(r,r+0.05+0.0095*e.w,d)*v;
+        c = mix(c,vec3f(select(0.0,1.0,k<0)),abs(k));
+      }
+      case 23: { // posterize
+        let n = max(1.0,e.z-1.0);
+        c = mix(c,floor(saturate(c)*n+0.5)/n,v);
+      }
+      case 24: { c = mix(c,unpack4x8unorm(u32(e.z)).rgb,v); } // colour overlay
+      case 25: { // film grain in the layer's own pixels
+        let size = layer.detail.zw;
+        let pixels = min(layer.box.x/layer.pixel.x,layer.pixel.z);
+        let cell = floor(q*size/max(e.z,size.x/max(pixels,1.0)));
+        let n = noise(cell + e.w*37.0) + noise(cell*1.7 + e.w*11.0 + 5.3) - 1.0;
+        let mid = 2.0*l-1.0;
+        c += n*v*0.28*(1.0-0.6*mid*mid);
+      }
       default: {}
     }
     c = saturate(c);
@@ -98,10 +140,16 @@ fn distanceToMask(p: vec2f) -> f32 {
   return length(max(q,vec2f(0))) + min(max(q.x,q.y),0.0) - corner;
 }
 
-fn finish(point: Point, sample: vec4f) -> vec4f {
+fn placeColor(point: Point, sample: vec4f) -> vec4f {
   let p = point.local;
-  let color = grade(sample.rgb/max(0.0001,sample.a));
+  let q = p/layer.box.xy+0.5;
+  var color = sample.rgb;
   var alpha = layer.look.x * sample.a;
+  if layer.top.a > 0 {
+    let bg = mix(layer.top.rgb,layer.bottom.rgb,saturate(q.y))/255.0;
+    color = mix(bg,color,sample.a);
+    alpha = layer.look.x;
+  }
   var shadow = 0.0;
   if layer.look.z > 0 {
     let d = distanceToMask(p);
@@ -124,6 +172,11 @@ fn finish(point: Point, sample: vec4f) -> vec4f {
   return coverage * vec4f(color*alpha, alpha+shadow*(1.0-alpha));
 }
 
+fn finish(point: Point, sample: vec4f) -> vec4f {
+  let q = point.local/layer.box.xy+0.5;
+  return placeColor(point,vec4f(grade(sample.rgb/max(0.0001,sample.a),q),sample.a));
+}
+
 fn uv(p: vec2f) -> vec2f {
   return mix(layer.crop.xy, layer.crop.zw, saturate(p/layer.box.xy+0.5));
 }
@@ -131,7 +184,7 @@ fn uv(p: vec2f) -> vec2f {
 // Inset videos can cover only a fraction of their source. Sample across
 // the output pixel to avoid shimmer as they move, as Fil's mipmaps do.
 fn small() -> bool {
-  let ratio = layer.pixel.zw * (layer.crop.zw-layer.crop.xy) * layer.pixel.xy / layer.box.xy;
+  let ratio = layer.pixel.zw * layer.pixel.xy / layer.box.xy;
   return layer.look.y > 0 && max(ratio.x,ratio.y) > 1.5;
 }
 
@@ -148,7 +201,7 @@ fn small() -> bool {
   return finish(p,textureSampleLevel(source,linearClamp,uv(p.local),0));
 }
 
-@fragment fn decoded(p: Point) -> @location(0) vec4f {
+fn readVideo(p: Point) -> vec4f {
   if small() {
     let d = layer.pixel.xy * 0.25;
     let f = d * vec2f(1,-1);
@@ -156,9 +209,19 @@ fn small() -> bool {
               textureSampleBaseClampToEdge(video,linearClamp,uv(p.local+d)) +
               textureSampleBaseClampToEdge(video,linearClamp,uv(p.local-f)) +
               textureSampleBaseClampToEdge(video,linearClamp,uv(p.local+f));
-    return finish(p, sum*0.25);
+    return sum*0.25;
   }
-  return finish(p,textureSampleBaseClampToEdge(video,linearClamp,uv(p.local)));
+  return textureSampleBaseClampToEdge(video,linearClamp,uv(p.local));
+}
+
+@fragment fn decoded(p: Point) -> @location(0) vec4f {
+  return finish(p,readVideo(p));
+}
+
+@fragment fn removed(p: Point) -> @location(0) vec4f {
+  let q = p.local/layer.box.xy+0.5;
+  let coverage = textureSampleLevel(source,linearClamp,q,0).a;
+  return finish(p,readVideo(p)*coverage);
 }
 
 @vertex fn screen(@builtin(vertex_index) i: u32) -> Point {
@@ -172,25 +235,64 @@ fn small() -> bool {
 
 // Filter premultiplied colour and coverage together. Outside the layer
 // the taps contribute transparent black, not a stretched edge pixel.
-fn gaussian(p: Point, axis: vec2i) -> vec4f {
-  let sigma = max(layer.iris.w, 0.01);
-  let radius = i32(ceil(sigma*3));
+fn gaussian(p: Point, axis: vec2i, sigma: f32) -> vec4f {
+  let step = max(1, i32(ceil(sigma/8.0)));
+  let radius = i32(ceil(sigma*3/f32(step)));
   let size = vec2i(textureDimensions(source));
   var sum = vec4f(0);
   var weight = 0.0;
   for (var i = -radius; i <= radius; i++) {
-    let w = exp(-0.5*f32(i*i)/(sigma*sigma));
-    let pos = vec2i(p.position.xy) + axis*i;
+    let x = i*step;
+    let w = exp(-0.5*f32(x*x)/(sigma*sigma));
+    let pos = vec2i(p.position.xy) + axis*x;
     if all(pos >= vec2i(0)) && all(pos < size) { sum += textureLoad(source,pos,0)*w; }
     weight += w;
   }
   return sum/weight;
 }
-@fragment fn horizontal(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(1,0)); }
-@fragment fn vertical(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(0,1)); }
+@fragment fn horizontal(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(1,0),max(layer.iris.w,0.01)); }
+@fragment fn vertical(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(0,1),max(layer.iris.w,0.01)); }
+@fragment fn softX(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(1,0),max(layer.detail.x,0.5)); }
+@fragment fn softY(p: Point) -> @location(0) vec4f { return gaussian(p,vec2i(0,1),max(layer.detail.y,0.5)); }
 
 @group(0) @binding(4) var previous: texture_2d<f32>;
 @group(0) @binding(5) var vectors: texture_2d<f32>;
+
+// Match paintBack's centred cover, including a transparent photo. The
+// foreground grade must not change the colour of the replacement.
+@fragment fn replaced(p: Point) -> @location(0) vec4f {
+  let q = p.local/layer.box.xy+0.5;
+  let coverage = textureSampleLevel(source,linearClamp,q,0).a;
+  let ratio = layer.pixel.zw/vec2f(textureDimensions(previous));
+  let uvPhoto = (q-0.5)*ratio/max(ratio.x,ratio.y)+0.5;
+  let bg = textureSampleLevel(previous,linearClamp,uvPhoto,0);
+  let subject = vec4f(grade(readVideo(p).rgb,q),1.0);
+  let composite = mix(bg,subject,coverage);
+  return placeColor(p,vec4f(composite.rgb/max(composite.a,0.0001),composite.a));
+}
+
+// Sample only the small background at guide resolution. Keep the sharp
+// foreground on the original decoder surface until the final blend.
+@fragment fn background(p: Point) -> @location(0) vec4f {
+  let d = 0.25 * (layer.crop.zw-layer.crop.xy) / vec2f(textureDimensions(source));
+  let f = d * vec2f(1,-1);
+  let q = mix(layer.crop.xy,layer.crop.zw,p.local);
+  let sum = textureSampleBaseClampToEdge(video,linearClamp,q-d) +
+            textureSampleBaseClampToEdge(video,linearClamp,q+d) +
+            textureSampleBaseClampToEdge(video,linearClamp,q-f) +
+            textureSampleBaseClampToEdge(video,linearClamp,q+f);
+  let alpha = 1.0-textureLoad(source,vec2i(p.position.xy),0).a;
+  return vec4f(grade(sum.rgb*0.25,p.local)*alpha,alpha);
+}
+
+@fragment fn defocused(p: Point) -> @location(0) vec4f {
+  let q = p.local/layer.box.xy+0.5;
+  let coverage = textureSampleLevel(source,linearClamp,q,0).a;
+  let blurred = textureSampleLevel(previous,linearClamp,q,0);
+  let sharp = grade(readVideo(p).rgb,q);
+  let bg = blurred.rgb/max(blurred.a,0.0001);
+  return placeColor(p,vec4f(mix(bg,sharp,coverage),1));
+}
 
 @fragment fn luma(p: Point) -> @location(0) f32 {
   let d = fwidth(p.local)*0.25;

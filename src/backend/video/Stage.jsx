@@ -1104,7 +1104,7 @@ export default function Stage({
           style={{ width: bw, height: bh }}
         >
           <canvas ref={canvas} style={{ width: bw, height: bh }} />
-          {full && timelineEnabled() && (
+          {timelineEnabled() && (
             <canvas
               ref={screen}
               className="ve-video-plane"

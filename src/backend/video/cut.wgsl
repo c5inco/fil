@@ -11,6 +11,8 @@
 @group(0) @binding(8) var background: texture_2d<f32>;
 @group(0) @binding(9) var blurred: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var soft: texture_2d<f32>;
+@group(0) @binding(11) var video: texture_external;
+@group(0) @binding(12) var<uniform> region: vec4f;
 
 fn sample4(uv: vec2f, d: vec2f) -> vec3f {
   return (textureSampleLevel(source, linearClamp, uv - d, 0).rgb +
@@ -21,28 +23,53 @@ fn sample4(uv: vec2f, d: vec2f) -> vec3f {
 
 // MediaPipe reads a canvas with its original aspect ratio before scaling
 // to the landscape model. Reconstruct its pixel centers even for portraits.
-fn smallSize() -> vec2f {
-  let size = vec2f(textureDimensions(source));
+fn smallSize(size: vec2f) -> vec2f {
   return max(vec2f(2), floor(size * min(1.0, 512.0/max(size.x,size.y)) + 0.5));
 }
 
-fn smallPixel(p: vec2f, size: vec2f) -> vec3f {
-  let uv = (clamp(p, vec2f(0), size-1.0) + 0.5) / size;
-  return textureSampleLevel(source, linearClamp, uv, 0).rgb;
+fn pixel(p: vec2f, size: vec2f) -> vec2f {
+  return (clamp(p, vec2f(0), size-1.0) + 0.5) / size;
 }
 
-@compute @workgroup_size(8,8)
-fn resize(@builtin(global_invocation_id) id: vec3u) {
-  let size = smallSize();
-  let pos = (vec2f(id.xy)+0.5) * size / vec2f(256,144) - 0.5;
-  let p = floor(pos);
-  let f = fract(pos);
-  let color = mix(mix(smallPixel(p,size), smallPixel(p+vec2f(1,0),size), f.x),
-                  mix(smallPixel(p+vec2f(0,1),size), smallPixel(p+1.0,size), f.x), f.y);
+fn modelPixel(id: vec3u, color: vec3f) {
   let i = (id.y * 256 + id.x) * 3;
   rgb[i] = color.r;
   rgb[i+1] = color.g;
   rgb[i+2] = color.b;
+}
+
+@compute @workgroup_size(8,8)
+fn resize(@builtin(global_invocation_id) id: vec3u) {
+  let size = smallSize(vec2f(textureDimensions(source)));
+  let pos = (vec2f(id.xy)+0.5) * size / vec2f(256,144) - 0.5;
+  let p = floor(pos);
+  let f = fract(pos);
+  let a = textureSampleLevel(source,linearClamp,pixel(p,size),0);
+  let b = textureSampleLevel(source,linearClamp,pixel(p+vec2f(1,0),size),0);
+  let c = textureSampleLevel(source,linearClamp,pixel(p+vec2f(0,1),size),0);
+  let d = textureSampleLevel(source,linearClamp,pixel(p+1.0,size),0);
+  modelPixel(id,mix(mix(a,b,f.x),mix(c,d,f.x),f.y).rgb);
+}
+
+fn videoPixel(q: vec2f) -> vec4f {
+  return textureSampleBaseClampToEdge(video,linearClamp,mix(region.xy,region.zw,q));
+}
+
+fn videoSize() -> vec2f {
+  return smallSize(vec2f(textureDimensions(video))*(region.zw-region.xy));
+}
+
+@compute @workgroup_size(8,8)
+fn resizeVideo(@builtin(global_invocation_id) id: vec3u) {
+  let size = videoSize();
+  let pos = (vec2f(id.xy)+0.5) * size / vec2f(256,144) - 0.5;
+  let p = floor(pos);
+  let f = fract(pos);
+  let a = videoPixel(pixel(p,size));
+  let b = videoPixel(pixel(p+vec2f(1,0),size));
+  let c = videoPixel(pixel(p+vec2f(0,1),size));
+  let d = videoPixel(pixel(p+1.0,size));
+  modelPixel(id,mix(mix(a,b,f.x),mix(c,d,f.x),f.y).rgb);
 }
 
 fn score(p: vec2i) -> f32 {
@@ -62,18 +89,32 @@ fn alpha(pixel: vec2f, size: vec2f) -> f32 {
   return smoothstep(0.35, 0.65, c);
 }
 
-@compute @workgroup_size(8,8)
-fn measure(@builtin(global_invocation_id) id: vec3u) {
-  if any(id.xy >= vec2u(params.xy)) { return; }
+fn record(id: vec3u, size: vec2f, color: vec3f) {
   let uv = (vec2f(id.xy)+0.5)/params.xy;
-  let size = smallSize();
   let pos = uv * size - 0.5;
   let p = floor(pos);
   let f = fract(pos);
   let a = mix(mix(alpha(p,size), alpha(p+vec2f(1,0),size), f.x),
               mix(alpha(p+vec2f(0,1),size), alpha(p+1.0,size), f.x), f.y);
-  let l = dot(sample4(uv, 0.25/params.xy), vec3f(0.299,0.587,0.114));
+  let l = dot(color, vec3f(0.299,0.587,0.114));
   moments[index(vec2i(id.xy))] = vec4f(l, a, l*l, l*a);
+}
+
+@compute @workgroup_size(8,8)
+fn measure(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= vec2u(params.xy)) { return; }
+  let uv = (vec2f(id.xy)+0.5)/params.xy;
+  record(id,smallSize(vec2f(textureDimensions(source))),sample4(uv,0.25/params.xy));
+}
+
+@compute @workgroup_size(8,8)
+fn measureVideo(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= vec2u(params.xy)) { return; }
+  let uv = (vec2f(id.xy)+0.5)/params.xy;
+  let d = 0.25/params.xy;
+  let f = d*vec2f(1,-1);
+  let sum = videoPixel(uv-d)+videoPixel(uv+d)+videoPixel(uv-f)+videoPixel(uv+f);
+  record(id,videoSize(),sum.rgb*0.25);
 }
 
 // Same two clipped windows as refineMask. Fit one line per window,
@@ -94,10 +135,7 @@ fn fit(@builtin(global_invocation_id) id: vec3u) {
   lines[index(p)] = vec2f(slope, m.y - slope*m.x);
 }
 
-@compute @workgroup_size(8,8)
-fn refine(@builtin(global_invocation_id) id: vec3u) {
-  if any(id.xy >= vec2u(params.xy)) { return; }
-  let p = vec2i(id.xy);
+fn backdrop(p: vec2i) -> f32 {
   let lo = max(vec2i(0), p-i32(params.z));
   let hi = min(vec2i(params.xy)-1, p+i32(params.z));
   var sum = vec2f(0);
@@ -106,7 +144,20 @@ fn refine(@builtin(global_invocation_id) id: vec3u) {
   }
   let n = hi-lo+1;
   let q = dot(sum, vec2f(moments[index(p)].x, 1)) / f32(n.x*n.y);
-  let bg = 1.0 - saturate((q-0.1)/0.8);
+  return 1.0 - saturate((q-0.1)/0.8);
+}
+
+@compute @workgroup_size(8,8)
+fn mask(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= vec2u(params.xy)) { return; }
+  textureStore(guide, id.xy, vec4f(1.0-backdrop(vec2i(id.xy))));
+}
+
+@compute @workgroup_size(8,8)
+fn refine(@builtin(global_invocation_id) id: vec3u) {
+  if any(id.xy >= vec2u(params.xy)) { return; }
+  let p = vec2i(id.xy);
+  let bg = backdrop(p);
   let color = sample4((vec2f(p)+0.5)/params.xy, 0.25/params.xy);
   textureStore(guide, p, vec4f(color * bg, bg));
 }

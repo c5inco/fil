@@ -1503,7 +1503,7 @@ function filterFor(c, P, k, card) {
 }
 // The part of a `bw` × `bh` box drawn at pose `P` that's on the frame, as
 // shares of it (a vignette's edges are what shows), or null for all of it.
-function seenOf(P, F, bw, bh) {
+export function seenOf(P, F, bw, bh) {
   if (P.rot) return null;
   const w = bw * P.s,
     h = bh * P.s;

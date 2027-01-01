@@ -24,6 +24,7 @@ import {
 } from './frame.js';
 import { gifWriter } from './gif.js';
 import { linkFonts } from '../fontLoader.js';
+import { rgbOf } from '../effects.js';
 import { cutBlur, cutsReady, cutLoaded } from './cutout.js';
 import { cutQueue } from './cutQueue.js';
 import { openTimeline, timelineMode, videoStack } from './timelineGpu.js';
@@ -580,6 +581,10 @@ async function render(
         })
       : new mb.Output({ format: kind(), target: new mb.BufferTarget() });
   const mode = format === 'mp4' && timelineMode(edit);
+  const background =
+    mode && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(edit.bg)
+      ? rgbOf(edit.bg).map((v, i) => (i === 3 ? 1 : v / 255))
+      : null;
   const encoding = gif
     ? null
     : {
@@ -686,7 +691,7 @@ async function render(
         if (c.kind !== 'video' || !c.asset) continue;
         const local = Math.max(0, Math.min(c.dur, t - c.at));
         const time = sourceTime(c, c.at + local);
-        const key = shared && !c.cut && !c.html && mediaOf(c);
+        const key = shared && !c.html && mediaOf(c);
         const held = key && shared.get(key);
         let frame;
         if (held && held.time === time) frame = held.frame;
@@ -789,28 +794,39 @@ async function render(
         const stack = videoStack(
           edit,
           t,
-          (c) => !readers.get(c.id)?.clear && shown.get(c.id),
+          (c) =>
+            c.kind === 'image'
+              ? pictures.get(c.asset)
+              : !readers.get(c.id)?.clear && shown.get(c.id),
+          (id) => pictures.get(id),
         );
         if (stack) {
           try {
+            // The render pass already clears every pixel. With a solid
+            // backdrop it can also flatten cutouts and uncovered edges,
+            // avoiding an entire trip through the 2D canvas. Motion must
+            // still see the transparent layers it sees in preview.
+            if (!stack.motion) stack.background = background;
             base = await timeline.render(stack, W, H);
-            // Only skip the 2D stage when the bottom layer covers the
-            // entire background and nothing remains to be drawn over it.
+            // Without a solid clear, only a full opaque video can cover
+            // the background. A full-size bitmap can have transparent pixels.
             const { p, bw, bh, mask, cut, clipRect, clipCircle } =
               stack.layers[0];
             direct =
               !base.overlays.length &&
               !cap?.on &&
               !base.dip &&
-              !mask &&
-              !cut &&
-              !stack.layers[0].sigma &&
-              !clipRect &&
-              clipCircle == null &&
-              !p.rot &&
-              p.op >= 1 &&
-              bw * p.s >= stack.F.w + 2 * Math.abs(p.x) &&
-              bh * p.s >= stack.F.h + 2 * Math.abs(p.y);
+              (!!stack.background ||
+                (!stack.layers[0].still &&
+                  !mask &&
+                  !cut &&
+                  !stack.layers[0].sigma &&
+                  !clipRect &&
+                  clipCircle == null &&
+                  !p.rot &&
+                  p.op >= 1 &&
+                  bw * p.s >= stack.F.w + 2 * Math.abs(p.x) &&
+                  bh * p.s >= stack.F.h + 2 * Math.abs(p.y)));
           } catch (error) {
             if (stack.layers.some((l) => l.cut) && !cutLoaded()) throw error;
             console.warn('WebGPU timeline failed, using normal export', error);
@@ -1063,7 +1079,6 @@ export class Frames {
       if (
         direct &&
         !clear &&
-        !c.cut &&
         Math.max(w, h) <= 8192 &&
         typeof VideoFrame === 'function' &&
         !(await track.getRotation()) &&
