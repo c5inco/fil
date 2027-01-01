@@ -97,19 +97,11 @@
 }
 .ve-res {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
 }
 .ve-res button {
   justify-content: center;
-}
-/* What it's made into: MP4, WebM, GIF or Lottie, in one row. */
-.ve-exp-format {
-  grid-template-columns: repeat(4, 1fr);
-}
-/* Two to pick from: the whole video or In to Out; a Lottie's pictures. */
-.ve-exp-part,
-.ve-exp-pictures {
-  grid-template-columns: repeat(2, 1fr);
 }
 /* How loud it's made (loudness.js). */
 .ve-loud {

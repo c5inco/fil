@@ -27,15 +27,11 @@ To see every kind of run without a key and without spending anything, start it o
 npm run pretend
 ```
 
-### Try WebGPU cutouts in this fork
+### Automatic WebGPU playback and MP4 exports in this fork
 
-For MP4 exports, this branch can run the existing person model, edge refinement and background removal or blur on WebGPU. To try it, open Fil in Chrome and run `localStorage.setItem('fil.webgpuCuts', '1')` in the browser console before exporting. Run `localStorage.removeItem('fil.webgpuCuts')` to switch back. Neither setting changes saved edits or preview.
+Fil uses WebGPU by default for supported video edits. It checks for a hardware adapter, a usable device, video frames and a WebGPU canvas. If setup fails or the device is lost, Fil switches to the usual renderer for the rest of the page session. Reload to try again. No setting changes your saved edits.
 
-The experiment uses one opaque, uncropped video layer per frame, on shots of at least 72 frames that qualify for parallel masks. Custom backdrops, supplied mattes and pixel effects still use the normal compositor. If WebGPU cannot start, Fil keeps its worker path. Compare edges and blur before relying on an export: GPU sampling differs from the preview.
-
-### Try WebGPU playback and multitrack MP4s
-
-In Chrome's console, run `localStorage.setItem('fil.webgpuTimeline', '1')` and reload Fil. To switch back, run `localStorage.removeItem('fil.webgpuTimeline')` and reload. This experiment takes precedence over `fil.webgpuCuts` and works without it. Both are off by default.
+To compare with the usual renderer, run `localStorage.setItem('fil.webgpuTimeline', '0')` in the browser console and reload. Run `localStorage.removeItem('fil.webgpuTimeline')` and reload to restore automatic selection. An existing value of `'1'` still checks hardware support. If you tried the earlier cutout experiment, run `localStorage.removeItem('fil.webgpuCuts')` too. That flag alone keeps the older single-layer MP4 path and normal preview.
 
 While playing or exporting an MP4, Fil can combine up to eight layers of opaque video and still images with colour effects, film grain, keyframed movement and blur, crops, round or circular masks and multiple person cutouts. A still between two videos can stay on the GPU as it moves. Wipes, irises, pushes, slides, dissolves, zooms, blur and whip transitions use the same compositor. Fil draws colour dips, flashes, titles, shapes and captions on top. Check fine edges, blur, grain, colour and mask shadows: the GPU samples them differently.
 

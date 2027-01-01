@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { useFresh } from './useFresh.js';
 import { matteSource } from './video/matteCloud.js';
-import { timelineEnabled } from './video/timelineEnabled.js';
+import { useTimelineEnabled } from './video/timelineEnabled.js';
 import { setPrompterApi } from './video/prompterHost.js';
 import {
   supabase as db,
@@ -1190,10 +1190,9 @@ function Studio({ route }) {
   // Large videos get their lighter copies made here (videoCopies.js): tiles
   // and full views play them once a refresh signs them. Let an active copy
   // finish, but don't start another transcode against the WebGPU editor.
+  const gpuEditor = useTimelineEnabled(linkedCanvas.open?.screen === 'video');
   useVideoCopies(assets, {
-    can:
-      memberEditable &&
-      !(linkedCanvas.open?.screen === 'video' && timelineEnabled()),
+    can: memberEditable && gpuEditor === false,
     onSaved: (asset) => {
       smallUrls.current.delete(asset.storage_path);
       viewUrls.current.delete(asset.storage_path);

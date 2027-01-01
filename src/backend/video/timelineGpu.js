@@ -6,7 +6,11 @@ import { hasBack } from './fitBack.js';
 import { matteClip } from './matteCloud.js';
 import { isScreen } from './screenFx.js';
 import { planOf } from './trackMattes.js';
-import { timelineEnabled } from './timelineEnabled.js';
+import {
+  disableTimeline,
+  timelineDevice,
+  timelineEnabled,
+} from './timelineEnabled.js';
 
 // Ordered like the cases in timeline.wgsl. Never drop an unsupported look.
 const looks = [
@@ -194,7 +198,6 @@ export function videoStack(edit, t, media, picture = media.picture) {
 }
 
 // A colour-only timeline doesn't need LiteRT, its model or its WASM loader.
-let graphics;
 const pipelines = new WeakMap();
 async function compile(device) {
   const { default: code } = await import('./timeline.wgsl?raw');
@@ -248,26 +251,21 @@ async function compile(device) {
   );
   device.lost.then(() => {
     state.lost = true;
+    disableTimeline();
   });
   return state;
 }
 
 export async function openTimeline(mode, stopped) {
-  const cuts =
-    mode === 'cuts'
-      ? await (await import('./cutGpu.js')).gpuCuts(stopped)
-      : null;
-  if (stopped()) {
-    cuts?.close();
-    return null;
-  }
+  const graphics = await timelineDevice();
+  if (!graphics || stopped()) return null;
+  let cuts;
   try {
-    const device =
-      cuts?.device ??
-      (await (graphics ??= navigator.gpu
-        .requestAdapter()
-        .then((a) => a?.requestDevice())));
-    if (!device) throw new Error('No WebGPU device');
+    if (mode === 'cuts') {
+      cuts = await (await import('./cutGpu.js')).gpuCuts(stopped);
+      if (!cuts) return null;
+    }
+    const device = cuts?.device ?? graphics;
     if (!pipelines.has(device)) pipelines.set(device, compile(device));
     const state = await pipelines.get(device);
     if (stopped()) {
@@ -278,6 +276,7 @@ export async function openTimeline(mode, stopped) {
     return compositor(device, state, cuts);
   } catch (error) {
     cuts?.close();
+    disableTimeline();
     throw error;
   }
 }

@@ -21,6 +21,63 @@ const { MediaStore, sceneKey } =
   await import('../../src/backend/video/media.js');
 const { SCENE_DRAWN } = await import('../../src/backend/video/scene.js');
 
+test('timelines use hardware by default, respect opt-out and fall back after device loss', async (t) => {
+  const { timelineMode } =
+    await import('../../src/backend/video/timelineGpu.js');
+  // Each page keeps its detection result until reload.
+  const hardware =
+    await import('../../src/backend/video/timelineEnabled.js?hardware');
+  const software =
+    await import('../../src/backend/video/timelineEnabled.js?software');
+  const edit = { clips: [{ kind: 'video', asset: 'a', cut: 'remove' }] };
+  const { promise: lost, resolve: lose } = Promise.withResolvers();
+  const device = { lost, importExternalTexture() {} };
+  const gpu = {
+    requestAdapter: async () => ({ requestDevice: async () => device }),
+  };
+  const previous = [
+    globalThis.VideoFrame,
+    globalThis.OffscreenCanvas,
+    navigator.gpu,
+  ];
+  t.after(() => {
+    [globalThis.VideoFrame, globalThis.OffscreenCanvas, navigator.gpu] =
+      previous;
+    localStorage.removeItem('fil.webgpuTimeline');
+    localStorage.removeItem('fil.webgpuCuts');
+  });
+  globalThis.VideoFrame = class {};
+  globalThis.OffscreenCanvas = class {
+    getContext(type) {
+      return type === 'webgpu' ? {} : null;
+    }
+  };
+  navigator.gpu = undefined;
+  assert.equal(timelineMode(edit), null);
+  navigator.gpu = {
+    requestAdapter: async () => ({
+      info: { isFallbackAdapter: true },
+      requestDevice: async () => device,
+    }),
+  };
+  assert.equal(await software.timelineDevice(), null);
+  navigator.gpu = gpu;
+  assert.equal(timelineMode(edit), 'cuts');
+  assert.equal(await hardware.timelineDevice(), device);
+  localStorage.setItem('fil.webgpuTimeline', '0');
+  assert.equal(timelineMode(edit), null);
+  assert.equal(await hardware.timelineDevice(), null);
+  localStorage.removeItem('fil.webgpuTimeline');
+  localStorage.setItem('fil.webgpuCuts', '1');
+  assert.equal(timelineMode(edit), null);
+  localStorage.setItem('fil.webgpuTimeline', '1');
+  assert.equal(timelineMode(edit), 'cuts');
+  lose();
+  await lost;
+  assert.equal(hardware.timelineEnabled(), false);
+  assert.equal(await hardware.timelineDevice(), null);
+});
+
 test('the GPU stack samples retimed video in lane order and leaves the title on top', async () => {
   const { videoStack } = await import('../../src/backend/video/timelineGpu.js');
   const clip = { kind: 'video', asset: 'a', at: 0, dur: 5 };

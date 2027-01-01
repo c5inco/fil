@@ -23,7 +23,7 @@ import {
   valueAt,
 } from './frame.js';
 import { matteFor, mattesOf, planOf } from './trackMattes.js';
-import { timelineEnabled } from './timelineEnabled.js';
+import { useTimelineEnabled } from './timelineEnabled.js';
 import { inv3, isTilted, mapPoint, shotTilt, tiltCss } from './tilt.js';
 import { inEnd } from './anims.js';
 import { isRound, pathPoints, roundPoint, withPoints } from './paths.js';
@@ -214,6 +214,7 @@ export default function Stage({
   const wrap = useRef(null);
   const canvas = useRef(null);
   const screen = useRef(null);
+  const gpu = useTimelineEnabled();
   const mid = useRef(null);
   // Shown full screen.
   const [full, setFull] = useState(false);
@@ -258,7 +259,7 @@ export default function Stage({
       cv.height = px.h;
     }
     player.attach(cv, screen.current);
-  }, [bw, bh, F.w, F.h, player, k, full]);
+  }, [bw, bh, F.w, F.h, player, k, full, gpu]);
   useEffect(() => () => player.attach(null), [player]);
 
   // Full screen: whether it's this stage, and drawn as the export is then.
@@ -1104,7 +1105,7 @@ export default function Stage({
           style={{ width: bw, height: bh }}
         >
           <canvas ref={canvas} style={{ width: bw, height: bh }} />
-          {timelineEnabled() && (
+          {gpu && (
             <canvas
               ref={screen}
               className="ve-video-plane"

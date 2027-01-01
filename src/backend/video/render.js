@@ -27,6 +27,7 @@ import { linkFonts } from '../fontLoader.js';
 import { rgbOf } from '../effects.js';
 import { cutBlur, cutsReady, cutLoaded } from './cutout.js';
 import { cutQueue } from './cutQueue.js';
+import { gpuPreference, timelineDevice } from './timelineEnabled.js';
 import { openTimeline, timelineMode, videoStack } from './timelineGpu.js';
 import { matteClip } from './matteCloud.js';
 import { cutFor } from './behind.js';
@@ -560,6 +561,8 @@ async function render(
   });
   // A GIF's frames, cut to its colours as they're drawn, kept in memory.
   const out = gif ? gifWriter(W, H, { clear }) : null;
+  let mode = format === 'mp4' && timelineMode(edit);
+  if (mode && !(await orStop(timelineDevice(), stopped))) mode = null;
   // On disk: written as it's made, a few MB at a time, its index at the
   // start in room kept for it (so it plays as it downloads; about 4 MB for
   // 25 minutes), or at the end. A WebM's index goes at its end.
@@ -580,7 +583,6 @@ async function render(
           }),
         })
       : new mb.Output({ format: kind(), target: new mb.BufferTarget() });
-  const mode = format === 'mp4' && timelineMode(edit);
   const background =
     mode && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(edit.bg)
       ? rgbOf(edit.bg).map((v, i) => (i === 3 ? 1 : v / 255))
@@ -763,7 +765,7 @@ async function render(
       try {
         if (
           navigator.gpu &&
-          localStorage.getItem('fil.webgpuCuts') === '1' &&
+          gpuPreference() === 'cuts' &&
           media.some((c) => cuts.has(c.id) && !c.cutBg)
         ) {
           const { gpuCuts } = await import('./cutGpu.js');

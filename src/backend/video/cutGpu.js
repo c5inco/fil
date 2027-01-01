@@ -13,7 +13,8 @@ let ready;
 async function compile() {
   await loadLiteRt('/litert_wasm_internal.js');
   const device = getWebGpuDevice();
-  if (!device) throw new Error('No WebGPU device');
+  if (!device || device.adapterInfo?.isFallbackAdapter)
+    throw new Error('No hardware WebGPU device');
   const format = navigator.gpu.getPreferredCanvasFormat();
   const module = device.createShaderModule({ code });
   const compute = (entryPoint, constants) =>

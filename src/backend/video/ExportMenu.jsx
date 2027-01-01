@@ -20,7 +20,7 @@ import {
   troubleSaid,
 } from './render.js';
 import { seeThrough } from './frame.js';
-import { timelineEnabled } from './timelineEnabled.js';
+import { useTimelineEnabled } from './timelineEnabled.js';
 import { capOf, cuesNow, trackFor } from './captions.js';
 import { downloadCaptions } from './CaptionsPanel.jsx';
 import { LOUDNESS, loudOf } from './loudness.js';
@@ -503,9 +503,10 @@ function ExportPanel({
     );
   const len = E.lengthOf(edit);
   const fps = edit.fps || 30;
+  const gpu = useTimelineEnabled();
   const [hevc, setHevc] = useState(false);
   useEffect(() => {
-    if (!timelineEnabled()) return;
+    if (!gpu) return;
     let stale = false;
     setHevc(false);
     canExport8k(edit.ratio, fps)
@@ -516,8 +517,8 @@ function ExportPanel({
     return () => {
       stale = true;
     };
-  }, [edit.ratio, fps]);
-  const max = fmt === 'mp4' && hevc ? 4320 : 2160;
+  }, [edit.ratio, fps, gpu]);
+  const max = fmt === 'mp4' && gpu && hevc ? 4320 : 2160;
   const res = Math.min(selected, max);
   const short_ = fmt === 'gif' ? gif.short : res;
   const size = E.sizeAt(edit.ratio, short_);
